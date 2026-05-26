@@ -1,0 +1,8 @@
+[tool.pytest.ini_options]
+markers = [
+    "smoke: Quick smoke test subset (~3 min)",
+    "e2e_smoke: E2E test smoke subset",
+    "p0: P0 priority acceptance test",
+    "p1: P1 priority acceptance test",
+    "slow: Long-running test (multi-stream, high latency)",
+]

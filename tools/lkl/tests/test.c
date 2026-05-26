@@ -56,7 +56,7 @@ static void print_log(void)
 {
 	char last;
 
-	printf(" log: |1\n");
+	printf(" log: |\n");
 	last = '\n';
 	while (head != tail) {
 		if (last == '\n')

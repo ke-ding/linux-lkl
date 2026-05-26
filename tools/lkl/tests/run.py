@@ -65,7 +65,10 @@ tests = [
     'config',
     'hijack-test.sh',
     'LKL_HIJACK_ZPOLINE=1 hijack-test.sh',
-    'disk-vfio-pci.sh',
+    'disk-vfio-pci.sh -t ext4 run',
+    'disk-vfio-pci.sh -t btrfs run',
+    'disk-vfio-pci.sh -t vfat run',
+    'disk-vfio-pci.sh -t xfs run'
 ]
 
 parser = argparse.ArgumentParser(description='LKL test runner')
@@ -135,7 +138,7 @@ for s in tap.run.suites:
         except:
             log = ""
 
-        jt = TestCase(t.description, elapsed_sec=secs, stdout=log, classname=s.name)
+        jt = TestCase(t.description, elapsed_sec=secs, stdout=log)
         if t.result == 'skip':
             jt.add_skipped_info(output=log)
         elif t.result == 'not ok':

@@ -1,0 +1,9 @@
+# compiled test binaries
+test_classify
+test_config
+test_log
+test_proxy
+test_rate_ctl
+test_scps
+test_session
+test_stats
