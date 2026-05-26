@@ -274,11 +274,11 @@ int wan_socket_setup(int fd, struct ipacc_ctx *ctx)
 void wan_tcp_info_dump(int fd, struct ipacc_ctx *ctx)
 {
 	struct lkl_tcp_info info;
-	socklen_t info_len = sizeof(info);
+	int info_len = sizeof(info);
 
 	memset(&info, 0, sizeof(info));
 	if (lkl_sys_getsockopt(fd, LKL_IPPROTO_TCP, LKL_TCP_INFO,
-			       (char *)&info, &info_len) < 0) {
+			       (void *)&info, &info_len) < 0) {
 		ipacc_log(LOG_WARN, "wan_tcp_info: getsockopt(LKL_TCP_INFO) failed");
 		return;
 	}
