@@ -529,8 +529,19 @@ int __inet_bind(struct sock *sk, struct sockaddr *uaddr, int addr_len,
 		goto out_release_sock;
 
 	inet->inet_rcv_saddr = inet->inet_saddr = addr->sin_addr.s_addr;
-	if (chk_addr_ret == RTN_MULTICAST || chk_addr_ret == RTN_BROADCAST)
-		inet->inet_saddr = 0;  /* Use device */
+	if (chk_addr_ret == RTN_MULTICAST || chk_addr_ret == RTN_BROADCAST) {
+		/* Transparent proxy sockets must keep the bound
+		 * (non-local) source address, even when the routing
+		 * table has no entry for it (common in LKL where the
+		 * local table may not exist, causing the default
+		 * RTN_BROADCAST to be returned).
+		 */
+		if (inet->inet_saddr &&
+		    inet_test_bit(TRANSPARENT, sk))
+			; /* preserve inet_saddr for spoofed source */
+		else
+			inet->inet_saddr = 0;  /* Use device */
+	}
 
 	/* Make sure we are allowed to bind here. */
 	if (snum || !(inet_test_bit(BIND_ADDRESS_NO_PORT, sk) ||

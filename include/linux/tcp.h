@@ -123,16 +123,28 @@ struct tcp_options_received {
 		snd_wscale : 4,	/* Window scaling received from sender	*/
 		rcv_wscale : 4;	/* Window scaling to send to receiver	*/
 	u8	saw_unknown:1,	/* Received unknown option		*/
+#if IS_ENABLED(CONFIG_TCP_SCPS_TP)
+		scps_tp_ok:1,	/* SCPS-TP option seen on SYN		*/
+		unused:6;
+#else
 		unused:7;
+#endif
 	u8	num_sacks;	/* Number of SACK blocks		*/
 	u16	user_mss;	/* mss requested by user in ioctl	*/
 	u16	mss_clamp;	/* Maximal mss, negotiated at connection setup */
+#if IS_ENABLED(CONFIG_TCP_SCPS_TP)
+	u16	scps_tp_caps;	/* SCPS-TP peer capability bits		*/
+#endif
 };
 
 static inline void tcp_clear_options(struct tcp_options_received *rx_opt)
 {
 	rx_opt->tstamp_ok = rx_opt->sack_ok = 0;
 	rx_opt->wscale_ok = rx_opt->snd_wscale = 0;
+#if IS_ENABLED(CONFIG_TCP_SCPS_TP)
+	rx_opt->scps_tp_ok = 0;
+	rx_opt->scps_tp_caps = 0;
+#endif
 #if IS_ENABLED(CONFIG_SMC)
 	rx_opt->smc_ok = 0;
 #endif
@@ -166,6 +178,10 @@ struct tcp_request_sock {
 						  * after data-in-SYN.
 						  */
 	u8				syn_tos;
+#ifdef CONFIG_TCP_SCPS_TP
+	u8				scps_tp_ok:1;
+	u16				scps_tp_caps;
+#endif
 #ifdef CONFIG_TCP_AO
 	u8				ao_keyid;
 	u8				ao_rcv_next;
@@ -227,6 +243,12 @@ struct tcp_sock {
 		tcp_usec_ts : 1, /* TSval values in usec */
 		is_sack_reneg:1,    /* in recovery from loss with SACK reneg? */
 		is_cwnd_limited:1;/* forward progress limited by snd_cwnd? */
+#if IS_ENABLED(CONFIG_TCP_SCPS_TP)
+	u8	syn_scps_tp:1,	/* SYN includes SCPS-TP Option 20 */
+		scps_tp_enabled:1; /* SCPS-TP enabled on this socket */
+	u16	scps_tp_caps;	/* Local SCPS-TP capability bits */
+	u16	scps_tp_peer_caps; /* Peer SCPS-TP capability bits */
+#endif
 	__cacheline_group_end(tcp_sock_read_txrx);
 
 	/* RX read-mostly hotpath cache lines */

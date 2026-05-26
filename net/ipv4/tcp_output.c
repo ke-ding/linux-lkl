@@ -427,6 +427,7 @@ static inline bool tcp_urg_mode(const struct tcp_sock *tp)
 #define OPTION_SMC		BIT(9)
 #define OPTION_MPTCP		BIT(10)
 #define OPTION_AO		BIT(11)
+#define OPTION_SCPS_TP		BIT(12)  /* SCPS-TP Option 20 */
 
 static void smc_options_write(__be32 *ptr, u16 *options)
 {
@@ -454,6 +455,9 @@ struct tcp_out_options {
 	__u32 tsval, tsecr;	/* need to include OPTION_TS */
 	struct tcp_fastopen_cookie *fastopen_cookie;	/* Fast open cookie */
 	struct mptcp_out_options mptcp;
+#ifdef CONFIG_TCP_SCPS_TP
+	u16 scps_tp_caps;	/* SCPS-TP caps for SYN/SYN-ACK */
+#endif
 };
 
 static void mptcp_options_write(struct tcphdr *th, __be32 *ptr,
@@ -710,6 +714,14 @@ static void tcp_options_write(struct tcphdr *th, struct tcp_sock *tp,
 			       opts->ws);
 	}
 
+#ifdef CONFIG_TCP_SCPS_TP
+	if (unlikely(OPTION_SCPS_TP & options)) {
+		*ptr++ = htonl((TCPOPT_SCPS_TP << 24) |
+			       (TCPOLEN_SCPS_TP << 16) |
+			       opts->scps_tp_caps);
+	}
+#endif
+
 	if (unlikely(opts->num_sack_blocks)) {
 		struct tcp_sack_block *sp = tp->rx_opt.dsack ?
 			tp->duplicate_sack : tp->selective_acks;
@@ -879,6 +891,18 @@ static unsigned int tcp_syn_options(struct sock *sk, struct sk_buff *skb,
 
 	smc_set_option(tp, opts, &remaining);
 
+#ifdef CONFIG_TCP_SCPS_TP
+	if (tp->scps_tp_enabled &&
+	    READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_scps_tp)) {
+		if (remaining >= TCPOLEN_SCPS_TP) {
+			opts->options |= OPTION_SCPS_TP;
+			opts->scps_tp_caps = tp->scps_tp_caps;
+			remaining -= TCPOLEN_SCPS_TP;
+			tp->syn_scps_tp = 1;
+		}
+	}
+#endif
+
 	if (sk_is_mptcp(sk)) {
 		unsigned int size;
 
@@ -926,6 +950,20 @@ static unsigned int tcp_synack_options(const struct sock *sk,
 	/* We always send an MSS option. */
 	opts->mss = mss;
 	remaining -= TCPOLEN_MSS_ALIGNED;
+
+#ifdef CONFIG_TCP_SCPS_TP
+	if (tcp_rsk(req)->scps_tp_ok &&
+	    READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_scps_tp)) {
+		if (remaining >= TCPOLEN_SCPS_TP) {
+			opts->options |= OPTION_SCPS_TP;
+			opts->scps_tp_caps = tcp_sk(sk)->scps_tp_caps &
+					     tcp_rsk(req)->scps_tp_caps;
+			remaining -= TCPOLEN_SCPS_TP;
+		} else {
+			tcp_rsk(req)->scps_tp_ok = 0;
+		}
+	}
+#endif
 
 	if (likely(ireq->wscale_ok)) {
 		opts->ws = ireq->rcv_wscale;
@@ -2608,7 +2646,7 @@ static bool tcp_small_queue_check(struct sock *sk, const struct sk_buff *skb,
 		      2 * skb->truesize,
 		      READ_ONCE(sk->sk_pacing_rate) >> READ_ONCE(sk->sk_pacing_shift));
 	if (sk->sk_pacing_status == SK_PACING_NONE)
-		limit = min_t(unsigned long, limit,
+		limit = max_t(unsigned long, limit,
 			      READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_limit_output_bytes));
 	limit <<= factor;
 

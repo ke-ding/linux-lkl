@@ -2259,6 +2259,25 @@ static int ip_route_input_slow(struct sk_buff *skb, __be32 daddr, __be32 saddr,
 			goto martian_source;
 	}
 
+#ifdef CONFIG_LKL_TCP_PROXY
+	/*
+	 * LKL TCP proxy hook sets pkt_type = PACKET_HOST for intercepted
+	 * TCP packets. Bypass fib_lookup entirely and force local delivery,
+	 * so we don't depend on a valid route for non-local destinations.
+	 */
+	if (skb->pkt_type == PACKET_HOST &&
+	    ip_hdr(skb)->protocol == IPPROTO_TCP) {
+		rth = rt_dst_alloc(dev, RTCF_LOCAL, RTN_LOCAL, false);
+		if (!rth)
+			goto e_nobufs;
+		rth->rt_is_input = 1;
+		rt_add_uncached_list(rth);
+		skb_dst_set(skb, &rth->dst);
+		err = 0;
+		goto out;
+	}
+#endif
+
 	/*
 	 *	Now we are ready to route packet.
 	 */
@@ -2730,6 +2749,32 @@ struct rtable *ip_route_output_key_hash_rcu(struct net *net, struct flowi4 *fl4,
 		flags |= RTCF_LOCAL;
 		goto make_route;
 	}
+
+#ifdef CONFIG_LKL_TCP_PROXY
+	/*
+	 * LKL TCP proxy output bypass: when the transparent proxy sends
+	 * TCP packets via a bound device, skip fib_lookup and route
+	 * directly out the bound interface. Without this, TCP responses
+	 * (e.g. SYN-ACK) fail because the proxy has no IP address and
+	 * therefore no connected route.
+	 */
+	if (fl4->flowi4_proto == IPPROTO_TCP && fl4->flowi4_oif) {
+		dev_out = dev_get_by_index_rcu(net, fl4->flowi4_oif);
+		if (dev_out && (dev_out->flags & IFF_UP)) {
+			if (!fl4->saddr) {
+				struct in_device *in_dev = __in_dev_get_rcu(dev_out);
+				if (in_dev)
+					fl4->saddr = inet_select_addr(dev_out, 0,
+								      RT_SCOPE_LINK);
+			}
+			if (!fl4->daddr)
+				fl4->daddr = fl4->saddr;
+			res->type = RTN_UNICAST;
+			flags |= RTCF_DIRECTSRC;
+			goto make_route;
+		}
+	}
+#endif
 
 	err = fib_lookup(net, fl4, res, 0);
 	if (err) {

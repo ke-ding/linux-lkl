@@ -98,6 +98,7 @@
 #include <linux/bpf_trace.h>
 #include <net/net_namespace.h>
 #include <net/sock.h>
+#include <net/lkl_tcp_hook.h>
 #include <net/busy_poll.h>
 #include <linux/rtnetlink.h>
 #include <linux/stat.h>
@@ -5613,6 +5614,14 @@ check_vlan_id:
 		 */
 		__vlan_hwaccel_clear_tag(skb);
 	}
+
+#ifdef CONFIG_LKL_TCP_PROXY
+	/*
+	 * LKL TCP proxy hook: intercept TCP packets on LKL netdevs
+	 * and set pkt_type = PACKET_HOST for local delivery.
+	 */
+	lkl_tcp_hook_evaluate(skb, skb->dev);
+#endif
 
 	type = skb->protocol;
 

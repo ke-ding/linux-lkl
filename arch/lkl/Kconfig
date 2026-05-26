@@ -189,3 +189,29 @@ config LKL_TCP_PROXY
 	  full-port transparent TCP proxying.
 
 	  If unsure, say N.
+
+config TCP_SCPS_TP
+	bool "SCPS-TP Option 20 (kind=20) support"
+	default n
+	help
+	  Enable SCPS-TP (Space Communications Protocol Specification -
+	  Transport Protocol) TCP Option 20 (kind=20) negotiation.
+	  This option adds capability negotiation between WAN-side TCP
+	  connections for SCPS-TP performance-enhancing proxies.
+
+	  When enabled, TCP sockets can use setsockopt(TCP_SCPS_TP_OPT)
+	  to enable/disable Option 20 on a per-socket basis, and the
+	  sysctl net.ipv4.tcp_scps_tp controls the global default.
+
+	  If unsure, say Y.
+
+config IP_TRANSPARENT_PROXY
+	bool "IP transparent proxy wildcard port support"
+	default n
+	help
+	  Enable wildcard port (0) transparent proxy listener lookup,
+	  enabling full-port TCP proxying. When enabled, the kernel
+	  allows transparent proxy listeners to bind to port 0 and
+	  receive connections for any destination port.
+
+	  If unsure, say N.

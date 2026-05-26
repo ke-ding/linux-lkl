@@ -3980,6 +3980,19 @@ ao_parse:
 		else
 			tp->fastopen_no_cookie = val;
 		break;
+#ifdef CONFIG_TCP_SCPS_TP
+	case TCP_SCPS_TP_OPT:
+		if (optlen < 1)
+			return -EINVAL;
+		if (val)
+			tp->scps_tp_enabled = 1;
+		else
+			tp->scps_tp_enabled = 0;
+		break;
+	case TCP_SCPS_TP_CAPS:
+		tp->scps_tp_caps = (u16)(val & 0xFFFF);
+		break;
+#endif
 	case TCP_TIMESTAMP:
 		if (!tp->repair) {
 			err = -EPERM;
@@ -4386,6 +4399,11 @@ int do_tcp_getsockopt(struct sock *sk, int level,
 			return -EFAULT;
 		return 0;
 	}
+#ifdef CONFIG_TCP_SCPS_TP
+	case TCP_SCPS_TP_CAPS:
+		val = tp->scps_tp_peer_caps;
+		break;
+#endif
 	case TCP_QUICKACK:
 		val = !inet_csk_in_pingpong_mode(sk);
 		break;

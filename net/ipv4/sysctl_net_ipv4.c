@@ -1449,6 +1449,15 @@ static struct ctl_table ipv4_net_table[] = {
 		.mode		= 0444,
 		.proc_handler	= proc_tcp_ehash_entries,
 	},
+#ifdef CONFIG_TCP_SCPS_TP
+	{
+		.procname	= "tcp_scps_tp",
+		.data		= &init_net.ipv4.sysctl_tcp_scps_tp,
+		.maxlen		= sizeof(int),
+		.mode		= 0644,
+		.proc_handler	= proc_dointvec,
+	},
+#endif
 	{
 		.procname	= "tcp_child_ehash_entries",
 		.data		= &init_net.ipv4.sysctl_tcp_child_ehash_entries,

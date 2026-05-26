@@ -137,6 +137,22 @@ enum {
 
 #define TCP_IS_MPTCP		43	/* Is MPTCP being used? */
 
+#define TCP_SCPS_TP_OPT		44	/* Enable/disable SCPS-TP Option 20  */
+#define TCP_SCPS_TP_CAPS	45	/* Set/get SCPS-TP local/negotiated caps */
+
+/*
+ * SCPS-TP Capability bits for TCP Option 20.
+ * Only TCP protocol features that require end-to-end (gw1<->gw2)
+ * negotiation are included. Local configuration parameters
+ * (socket buffer size, keepalive settings, etc.) are set via
+ * setsockopt and are NOT part of the capability negotiation.
+ */
+#define TCP_SCPS_TP_CAP_SACK		0x0001	/* SACK permitted             */
+#define TCP_SCPS_TP_CAP_WSCALE		0x0002	/* Window scaling             */
+#define TCP_SCPS_TP_CAP_TSTAMP		0x0004	/* Timestamps                 */
+#define TCP_SCPS_TP_CAP_BBR		0x0008	/* BBR congestion control     */
+/* bits 0x0010 ~ 0x8000 reserved for future TCP protocol features */
+
 #define TCP_REPAIR_ON		1
 #define TCP_REPAIR_OFF		0
 #define TCP_REPAIR_OFF_NO_WP	-1	/* Turn off without window probes */

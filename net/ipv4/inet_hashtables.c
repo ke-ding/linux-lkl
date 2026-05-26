@@ -234,9 +234,29 @@ int __inet_inherit_port(const struct sock *sk, struct sock *child)
 	tb = inet_csk(sk)->icsk_bind_hash;
 	tb2 = inet_csk(sk)->icsk_bind2_hash;
 	if (unlikely(!tb || !tb2)) {
-		spin_unlock(&head2->lock);
-		spin_unlock(&head->lock);
-		return -ENOENT;
+		/* Listener has no bind hash (e.g. IP_TRANSPARENT with
+		 * wildcard port). Look up or create bind buckets for the
+		 * child's actual port instead of inheriting from listener.
+		 */
+		l3mdev = inet_sk_bound_l3mdev(sk);
+
+		inet_bind_bucket_for_each(tb, &head->chain) {
+			if (inet_bind_bucket_match(tb, net, port, l3mdev))
+				break;
+		}
+		if (!tb) {
+			tb = inet_bind_bucket_create(table->bind_bucket_cachep,
+						     net, head, port, l3mdev);
+			if (!tb) {
+				spin_unlock(&head2->lock);
+				spin_unlock(&head->lock);
+				return -ENOMEM;
+			}
+			created_inet_bind_bucket = true;
+		}
+		update_fastreuse = true;
+
+		goto bhash2_find;
 	}
 	if (tb->port != port) {
 		l3mdev = inet_sk_bound_l3mdev(sk);

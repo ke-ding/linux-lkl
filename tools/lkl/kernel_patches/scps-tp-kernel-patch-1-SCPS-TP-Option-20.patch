@@ -1,0 +1,365 @@
+diff -ruN a/arch/lkl/Kconfig b/arch/lkl/Kconfig
+--- a/arch/lkl/Kconfig	2026-05-18 19:12:57.014490000 +0800
++++ b/arch/lkl/Kconfig	2026-05-18 19:12:57.015908381 +0800
+@@ -176,3 +176,18 @@
+ 	help
+ 	  Set to "y" if LKL should call the host memmove hook instead of
+ 	  performing memory moves manually.
++
++config TCP_SCPS_TP
++	bool "SCPS-TP Option 20 (kind=20) support"
++	default n
++	help
++	  Enable SCPS-TP (Space Communications Protocol Specification -
++	  Transport Protocol) TCP Option 20 (kind=20) negotiation.
++	  This option adds capability negotiation between WAN-side TCP
++	  connections for SCPS-TP performance-enhancing proxies.
++
++	  When enabled, TCP sockets can use setsockopt(TCP_SCPS_TP_OPT)
++	  to enable/disable Option 20 on a per-socket basis, and the
++	  sysctl net.ipv4.tcp_scps_tp controls the global default.
++
++	  If unsure, say Y.
+diff -ruN a/include/linux/tcp.h b/include/linux/tcp.h
+--- a/include/linux/tcp.h	2026-05-18 19:12:57.001530259 +0800
++++ b/include/linux/tcp.h	2026-05-18 19:05:17.825805493 +0800
+@@ -123,16 +123,28 @@
+ 		snd_wscale : 4,	/* Window scaling received from sender	*/
+ 		rcv_wscale : 4;	/* Window scaling to send to receiver	*/
+ 	u8	saw_unknown:1,	/* Received unknown option		*/
++#if IS_ENABLED(CONFIG_TCP_SCPS_TP)
++		scps_tp_ok:1,	/* SCPS-TP option seen on SYN		*/
++		unused:6;
++#else
+ 		unused:7;
++#endif
+ 	u8	num_sacks;	/* Number of SACK blocks		*/
+ 	u16	user_mss;	/* mss requested by user in ioctl	*/
+ 	u16	mss_clamp;	/* Maximal mss, negotiated at connection setup */
++#if IS_ENABLED(CONFIG_TCP_SCPS_TP)
++	u16	scps_tp_caps;	/* SCPS-TP peer capability bits		*/
++#endif
+ };
+ 
+ static inline void tcp_clear_options(struct tcp_options_received *rx_opt)
+ {
+ 	rx_opt->tstamp_ok = rx_opt->sack_ok = 0;
+ 	rx_opt->wscale_ok = rx_opt->snd_wscale = 0;
++#if IS_ENABLED(CONFIG_TCP_SCPS_TP)
++	rx_opt->scps_tp_ok = 0;
++	rx_opt->scps_tp_caps = 0;
++#endif
+ #if IS_ENABLED(CONFIG_SMC)
+ 	rx_opt->smc_ok = 0;
+ #endif
+@@ -165,6 +177,10 @@
+ 						  * after data-in-SYN.
+ 						  */
+ 	u8				syn_tos;
++#ifdef CONFIG_TCP_SCPS_TP
++	u8				scps_tp_ok:1;
++	u16				scps_tp_caps;
++#endif
+ };
+ 
+ static inline struct tcp_request_sock *tcp_rsk(const struct request_sock *req)
+@@ -279,6 +295,12 @@
+ 		syn_fastopen_ch:1, /* Active TFO re-enabling probe */
+ 		syn_data_acked:1,/* data in SYN is acked by SYN-ACK */
+ 		is_cwnd_limited:1;/* forward progress limited by snd_cwnd? */
++#ifdef CONFIG_TCP_SCPS_TP
++		u8	syn_scps_tp:1,	/* SYN includes SCPS-TP Option 20 */
++			scps_tp_enabled:1; /* SCPS-TP enabled on this socket */
++		u16	scps_tp_caps;	/* Local SCPS-TP capability bits */
++		u16	scps_tp_peer_caps; /* Peer SCPS-TP capability bits */
++#endif
+ 	u32	tlp_high_seq;	/* snd_nxt at the time of TLP */
+ 
+ 	u32	tcp_tx_delay;	/* delay (in usec) added to TX packets */
+diff -ruN a/include/net/netns/ipv4.h b/include/net/netns/ipv4.h
+--- a/include/net/netns/ipv4.h	2026-05-18 19:12:56.976319491 +0800
++++ b/include/net/netns/ipv4.h	2026-05-18 19:05:17.825805493 +0800
+@@ -185,6 +185,9 @@
+ 	unsigned long tfo_active_disable_stamp;
+ 	u32 tcp_challenge_timestamp;
+ 	u32 tcp_challenge_count;
++#ifdef CONFIG_TCP_SCPS_TP
++	int sysctl_tcp_scps_tp;
++#endif
+ 	u8 sysctl_tcp_plb_enabled;
+ 	u8 sysctl_tcp_plb_idle_rehash_rounds;
+ 	u8 sysctl_tcp_plb_rehash_rounds;
+diff -ruN a/include/net/tcp.h b/include/net/tcp.h
+--- a/include/net/tcp.h	2026-05-18 19:12:56.981393808 +0800
++++ b/include/net/tcp.h	2026-05-18 19:05:17.826805496 +0800
+@@ -189,6 +189,7 @@
+ #define TCPOPT_MD5SIG		19	/* MD5 Signature (RFC2385) */
+ #define TCPOPT_MPTCP		30	/* Multipath TCP (RFC6824) */
+ #define TCPOPT_FASTOPEN		34	/* Fast open (RFC7413) */
++#define TCPOPT_SCPS_TP		20	/* SCPS-TP capability negotiation    */
+ #define TCPOPT_EXP		254	/* Experimental */
+ /* Magic number to be after the option value for sharing TCP
+  * experimental options. See draft-ietf-tcpm-experimental-options-00.txt
+@@ -207,6 +208,7 @@
+ #define TCPOLEN_MD5SIG         18
+ #define TCPOLEN_FASTOPEN_BASE  2
+ #define TCPOLEN_EXP_FASTOPEN_BASE  4
++#define TCPOLEN_SCPS_TP		4	/* kind(1) + len(1) + caps(2)        */
+ #define TCPOLEN_EXP_SMC_BASE   6
+ 
+ /* But this is what stacks really send out. */
+diff -ruN a/include/uapi/linux/tcp.h b/include/uapi/linux/tcp.h
+--- a/include/uapi/linux/tcp.h	2026-05-18 19:12:56.972507229 +0800
++++ b/include/uapi/linux/tcp.h	2026-05-18 19:05:17.826805496 +0800
+@@ -129,6 +129,21 @@
+ 
+ #define TCP_TX_DELAY		37	/* delay outgoing packets by XX usec */
+ 
++#define TCP_SCPS_TP_OPT		38	/* Enable/disable SCPS-TP Option 20  */
++#define TCP_SCPS_TP_CAPS	39	/* Set/get SCPS-TP local/negotiated caps */
++
++/*
++ * SCPS-TP Capability bits for TCP Option 20.
++ * Only TCP protocol features that require end-to-end (gw1↔gw2)
++ * negotiation are included. Local configuration parameters
++ * (socket buffer size, keepalive settings, etc.) are set via
++ * setsockopt and are NOT part of the capability negotiation.
++ */
++#define TCP_SCPS_TP_CAP_SACK		0x0001	/* SACK permitted             */
++#define TCP_SCPS_TP_CAP_WSCALE		0x0002	/* Window scaling             */
++#define TCP_SCPS_TP_CAP_TSTAMP		0x0004	/* Timestamps                 */
++#define TCP_SCPS_TP_CAP_BBR		0x0008	/* BBR congestion control     */
++/* bits 0x0010 ~ 0x8000 reserved for future TCP protocol features */
+ 
+ #define TCP_REPAIR_ON		1
+ #define TCP_REPAIR_OFF		0
+diff -ruN a/net/ipv4/sysctl_net_ipv4.c b/net/ipv4/sysctl_net_ipv4.c
+--- a/net/ipv4/sysctl_net_ipv4.c	2026-05-18 19:12:56.985319527 +0800
++++ b/net/ipv4/sysctl_net_ipv4.c	2026-05-18 19:05:17.841805530 +0800
+@@ -1381,6 +1381,15 @@
+ 		.mode		= 0444,
+ 		.proc_handler	= proc_tcp_ehash_entries,
+ 	},
++#ifdef CONFIG_TCP_SCPS_TP
++	{
++		.procname	= "tcp_scps_tp",
++		.data		= &init_net.ipv4.sysctl_tcp_scps_tp,
++		.maxlen		= sizeof(int),
++		.mode		= 0644,
++		.proc_handler	= proc_dointvec,
++	},
++#endif
+ 	{
+ 		.procname	= "tcp_child_ehash_entries",
+ 		.data		= &init_net.ipv4.sysctl_tcp_child_ehash_entries,
+diff -ruN a/net/ipv4/tcp.c b/net/ipv4/tcp.c
+--- a/net/ipv4/tcp.c	2026-05-18 19:12:56.990344518 +0800
++++ b/net/ipv4/tcp.c	2026-05-18 19:05:17.844805537 +0800
+@@ -3630,6 +3630,19 @@
+ 		else
+ 			tp->fastopen_no_cookie = val;
+ 		break;
++#ifdef CONFIG_TCP_SCPS_TP
++	case TCP_SCPS_TP_OPT:
++		if (optlen < 1)
++			return -EINVAL;
++		if (val)
++			tp->scps_tp_enabled = 1;
++		else
++			tp->scps_tp_enabled = 0;
++		break;
++	case TCP_SCPS_TP_CAPS:
++		tp->scps_tp_caps = (u16)(val & 0xFFFF);
++		break;
++#endif
+ 	case TCP_TIMESTAMP:
+ 		if (!tp->repair)
+ 			err = -EPERM;
+@@ -4020,6 +4033,11 @@
+ 			return -EFAULT;
+ 		return 0;
+ 	}
++#ifdef CONFIG_TCP_SCPS_TP
++	case TCP_SCPS_TP_CAPS:
++		val = tp->scps_tp_peer_caps;
++		break;
++#endif
+ 	case TCP_QUICKACK:
+ 		val = !inet_csk_in_pingpong_mode(sk);
+ 		break;
+diff -ruN a/net/ipv4/tcp_input.c b/net/ipv4/tcp_input.c
+--- a/net/ipv4/tcp_input.c	2026-05-18 19:12:56.995319567 +0800
++++ b/net/ipv4/tcp_input.c	2026-05-18 19:05:17.846805542 +0800
+@@ -4145,6 +4145,17 @@
+ 				 */
+ 				break;
+ #endif
++#ifdef CONFIG_TCP_SCPS_TP
++			case TCPOPT_SCPS_TP:
++				if (opsize == TCPOLEN_SCPS_TP && th->syn &&
++				    !estab &&
++				    READ_ONCE(net->ipv4.sysctl_tcp_scps_tp)) {
++					opt_rx->scps_tp_ok = 1;
++					opt_rx->scps_tp_caps =
++						get_unaligned_be16(ptr);
++				}
++				break;
++#endif
+ 			case TCPOPT_FASTOPEN:
+ 				tcp_parse_fastopen_option(
+ 					opsize - TCPOLEN_FASTOPEN_BASE,
+@@ -6334,6 +6345,21 @@
+ 
+ 		tcp_finish_connect(sk, skb);
+ 
++#ifdef CONFIG_TCP_SCPS_TP
++		if (tp->rx_opt.scps_tp_ok) {
++			/* Server echoed SCPS-TP: compute negotiated caps */
++			tp->scps_tp_peer_caps = tp->rx_opt.scps_tp_caps;
++			tp->scps_tp_caps &= tp->scps_tp_peer_caps;
++		} else if (tp->syn_scps_tp) {
++			/* Server did not echo SCPS-TP, disable on this socket.
++			 * Unlike SMC, SCPS-TP is optional acceleration so the
++			 * connection continues without it.
++			 */
++			tp->scps_tp_enabled = 0;
++			tp->scps_tp_caps = 0;
++		}
++#endif
++
+ 		fastopen_fail = (tp->syn_fastopen || tp->syn_data) &&
+ 				tcp_rcv_fastopen_synack(sk, skb, &foc);
+ 
+@@ -6830,6 +6856,10 @@
+ 	ireq->smc_ok = rx_opt->smc_ok && !(tcp_sk(sk)->smc_hs_congested &&
+ 			tcp_sk(sk)->smc_hs_congested(sk));
+ #endif
++#ifdef CONFIG_TCP_SCPS_TP
++	tcp_rsk(req)->scps_tp_ok = rx_opt->scps_tp_ok;
++	tcp_rsk(req)->scps_tp_caps = rx_opt->scps_tp_caps;
++#endif
+ }
+ 
+ struct request_sock *inet_reqsk_alloc(const struct request_sock_ops *ops,
+@@ -7012,6 +7042,9 @@
+ 	if (IS_ENABLED(CONFIG_SMC) && want_cookie)
+ 		tmp_opt.smc_ok = 0;
+ 
++	if (IS_ENABLED(CONFIG_TCP_SCPS_TP) && want_cookie)
++		tmp_opt.scps_tp_ok = 0;
++
+ 	tmp_opt.tstamp_ok = tmp_opt.saw_tstamp;
+ 	tcp_openreq_init(req, &tmp_opt, skb, sk);
+ 	inet_rsk(req)->no_srccheck = inet_test_bit(TRANSPARENT, sk);
+diff -ruN a/net/ipv4/tcp_ipv4.c b/net/ipv4/tcp_ipv4.c
+--- a/net/ipv4/tcp_ipv4.c	2026-05-18 19:12:57.009291526 +0800
++++ b/net/ipv4/tcp_ipv4.c	2026-05-18 19:05:17.847805544 +0800
+@@ -3224,6 +3224,9 @@
+ 
+ 	net->ipv4.sysctl_tcp_sack = 1;
+ 	net->ipv4.sysctl_tcp_window_scaling = 1;
++#ifdef CONFIG_TCP_SCPS_TP
++	net->ipv4.sysctl_tcp_scps_tp = 1;
++#endif
+ 	net->ipv4.sysctl_tcp_timestamps = 1;
+ 	net->ipv4.sysctl_tcp_early_retrans = 3;
+ 	net->ipv4.sysctl_tcp_recovery = TCP_RACK_LOSS_DETECTION;
+diff -ruN a/net/ipv4/tcp_minisocks.c b/net/ipv4/tcp_minisocks.c
+--- a/net/ipv4/tcp_minisocks.c	2026-05-18 19:12:57.014434472 +0800
++++ b/net/ipv4/tcp_minisocks.c	2026-05-18 19:05:17.848805547 +0800
+@@ -539,6 +539,14 @@
+ 
+ 	newtp->rx_opt.tstamp_ok = ireq->tstamp_ok;
+ 	newtp->rx_opt.sack_ok = ireq->sack_ok;
++#ifdef CONFIG_TCP_SCPS_TP
++	newtp->rx_opt.scps_tp_ok = treq->scps_tp_ok;
++	newtp->rx_opt.scps_tp_caps = treq->scps_tp_caps;
++	newtp->scps_tp_enabled = oldtp->scps_tp_enabled;
++	newtp->scps_tp_caps = oldtp->scps_tp_caps;
++	newtp->scps_tp_peer_caps = treq->scps_tp_caps;
++	newtp->scps_tp_caps &= newtp->scps_tp_peer_caps;
++#endif
+ 	newtp->window_clamp = req->rsk_window_clamp;
+ 	newtp->rcv_ssthresh = req->rsk_rcv_wnd;
+ 	newtp->rcv_wnd = req->rsk_rcv_wnd;
+diff -ruN a/net/ipv4/tcp_output.c b/net/ipv4/tcp_output.c
+--- a/net/ipv4/tcp_output.c	2026-05-18 19:12:56.967895767 +0800
++++ b/net/ipv4/tcp_output.c	2026-05-18 19:05:17.851805554 +0800
+@@ -422,6 +422,7 @@
+ #define OPTION_FAST_OPEN_COOKIE	BIT(8)
+ #define OPTION_SMC		BIT(9)
+ #define OPTION_MPTCP		BIT(10)
++#define OPTION_SCPS_TP		BIT(11)  /* SCPS-TP Option 20, uses free bit 11 */
+ 
+ static void smc_options_write(__be32 *ptr, u16 *options)
+ {
+@@ -449,6 +450,9 @@
+ 	__u32 tsval, tsecr;	/* need to include OPTION_TS */
+ 	struct tcp_fastopen_cookie *fastopen_cookie;	/* Fast open cookie */
+ 	struct mptcp_out_options mptcp;
++#ifdef CONFIG_TCP_SCPS_TP
++	u16 scps_tp_caps;	/* SCPS-TP caps for SYN/SYN-ACK */
++#endif
+ };
+ 
+ static void mptcp_options_write(struct tcphdr *th, __be32 *ptr,
+@@ -664,6 +668,14 @@
+ 			       opts->ws);
+ 	}
+ 
++#ifdef CONFIG_TCP_SCPS_TP
++	if (unlikely(OPTION_SCPS_TP & options)) {
++		*ptr++ = htonl((TCPOPT_SCPS_TP << 24) |
++			       (TCPOLEN_SCPS_TP << 16) |
++			       opts->scps_tp_caps);
++	}
++#endif
++
+ 	if (unlikely(opts->num_sack_blocks)) {
+ 		struct tcp_sack_block *sp = tp->rx_opt.dsack ?
+ 			tp->duplicate_sack : tp->selective_acks;
+@@ -831,6 +843,18 @@
+ 
+ 	smc_set_option(tp, opts, &remaining);
+ 
++#ifdef CONFIG_TCP_SCPS_TP
++	if (tp->scps_tp_enabled &&
++	    READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_scps_tp)) {
++		if (remaining >= TCPOLEN_SCPS_TP) {
++			opts->options |= OPTION_SCPS_TP;
++			opts->scps_tp_caps = tp->scps_tp_caps;
++			remaining -= TCPOLEN_SCPS_TP;
++			tp->syn_scps_tp = 1;
++		}
++	}
++#endif
++
+ 	if (sk_is_mptcp(sk)) {
+ 		unsigned int size;
+ 
+@@ -877,6 +901,20 @@
+ 	opts->mss = mss;
+ 	remaining -= TCPOLEN_MSS_ALIGNED;
+ 
++#ifdef CONFIG_TCP_SCPS_TP
++	if (tcp_rsk(req)->scps_tp_ok &&
++	    READ_ONCE(sock_net(sk)->ipv4.sysctl_tcp_scps_tp)) {
++		if (remaining >= TCPOLEN_SCPS_TP) {
++			opts->options |= OPTION_SCPS_TP;
++			opts->scps_tp_caps = tcp_sk(sk)->scps_tp_caps &
++					     tcp_rsk(req)->scps_tp_caps;
++			remaining -= TCPOLEN_SCPS_TP;
++		} else {
++			tcp_rsk(req)->scps_tp_ok = 0;
++		}
++	}
++#endif
++
+ 	if (likely(ireq->wscale_ok)) {
+ 		opts->ws = ireq->rcv_wscale;
+ 		opts->options |= OPTION_WSCALE;
+diff -ruN a/tools/lkl/kernel.config b/tools/lkl/kernel.config
+--- a/tools/lkl/kernel.config	1970-01-01 08:00:00.000000000 +0800
++++ b/tools/lkl/kernel.config	2026-05-18 19:12:57.015954898 +0800
+@@ -0,0 +1 @@
++CONFIG_TCP_SCPS_TP=y

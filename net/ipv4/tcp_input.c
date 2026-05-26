@@ -4276,6 +4276,17 @@ void tcp_parse_options(const struct net *net,
 				 */
 				break;
 #endif
+#ifdef CONFIG_TCP_SCPS_TP
+			case TCPOPT_SCPS_TP:
+				if (opsize == TCPOLEN_SCPS_TP && th->syn &&
+				    !estab &&
+				    READ_ONCE(net->ipv4.sysctl_tcp_scps_tp)) {
+					opt_rx->scps_tp_ok = 1;
+					opt_rx->scps_tp_caps =
+						get_unaligned_be16(ptr);
+				}
+				break;
+#endif
 			case TCPOPT_FASTOPEN:
 				tcp_parse_fastopen_option(
 					opsize - TCPOLEN_FASTOPEN_BASE,
@@ -6548,6 +6559,21 @@ consume:
 
 		tcp_finish_connect(sk, skb);
 
+#ifdef CONFIG_TCP_SCPS_TP
+		if (tp->rx_opt.scps_tp_ok) {
+			/* Server echoed SCPS-TP: compute negotiated caps */
+			tp->scps_tp_peer_caps = tp->rx_opt.scps_tp_caps;
+			tp->scps_tp_caps &= tp->scps_tp_peer_caps;
+		} else if (tp->syn_scps_tp) {
+			/* Server did not echo SCPS-TP, disable on this socket.
+			 * Unlike SMC, SCPS-TP is optional acceleration so the
+			 * connection continues without it.
+			 */
+			tp->scps_tp_enabled = 0;
+			tp->scps_tp_caps = 0;
+		}
+#endif
+
 		fastopen_fail = (tp->syn_fastopen || tp->syn_data) &&
 				tcp_rcv_fastopen_synack(sk, skb, &foc);
 
@@ -7073,6 +7099,10 @@ static void tcp_openreq_init(struct request_sock *req,
 	ireq->smc_ok = rx_opt->smc_ok && !(tcp_sk(sk)->smc_hs_congested &&
 			tcp_sk(sk)->smc_hs_congested(sk));
 #endif
+#ifdef CONFIG_TCP_SCPS_TP
+	tcp_rsk(req)->scps_tp_ok = rx_opt->scps_tp_ok;
+	tcp_rsk(req)->scps_tp_caps = rx_opt->scps_tp_caps;
+#endif
 }
 
 /*
@@ -7240,6 +7270,11 @@ int tcp_conn_request(struct request_sock_ops *rsk_ops,
 
 	if (IS_ENABLED(CONFIG_SMC) && want_cookie)
 		tmp_opt.smc_ok = 0;
+
+#ifdef CONFIG_TCP_SCPS_TP
+	if (IS_ENABLED(CONFIG_TCP_SCPS_TP) && want_cookie)
+		tmp_opt.scps_tp_ok = 0;
+#endif
 
 	tmp_opt.tstamp_ok = tmp_opt.saw_tstamp;
 	tcp_openreq_init(req, &tmp_opt, skb, sk);

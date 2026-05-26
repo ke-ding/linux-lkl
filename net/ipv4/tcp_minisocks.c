@@ -562,6 +562,14 @@ struct sock *tcp_create_openreq_child(const struct sock *sk,
 
 	newtp->rx_opt.tstamp_ok = ireq->tstamp_ok;
 	newtp->rx_opt.sack_ok = ireq->sack_ok;
+#ifdef CONFIG_TCP_SCPS_TP
+	newtp->rx_opt.scps_tp_ok = treq->scps_tp_ok;
+	newtp->rx_opt.scps_tp_caps = treq->scps_tp_caps;
+	newtp->scps_tp_enabled = oldtp->scps_tp_enabled;
+	newtp->scps_tp_caps = oldtp->scps_tp_caps;
+	newtp->scps_tp_peer_caps = treq->scps_tp_caps;
+	newtp->scps_tp_caps &= newtp->scps_tp_peer_caps;
+#endif
 	newtp->window_clamp = req->rsk_window_clamp;
 	newtp->rcv_ssthresh = req->rsk_rcv_wnd;
 	newtp->rcv_wnd = req->rsk_rcv_wnd;

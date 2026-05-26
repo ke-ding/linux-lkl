@@ -963,6 +963,10 @@ struct request_sock *inet_reqsk_alloc(const struct request_sock_ops *ops,
 		ireq->ireq_state = TCP_NEW_SYN_RECV;
 		write_pnet(&ireq->ireq_net, sock_net(sk_listener));
 		ireq->ireq_family = sk_listener->sk_family;
+#ifdef CONFIG_TCP_SCPS_TP
+		req_to_sk(req)->sk_bound_dev_if =
+			READ_ONCE(sk_listener->sk_bound_dev_if);
+#endif
 		req->timeout = TCP_TIMEOUT_INIT;
 	}
 
@@ -1358,7 +1362,13 @@ int inet_csk_listen_start(struct sock *sk)
 	 * after validation is complete.
 	 */
 	inet_sk_state_store(sk, TCP_LISTEN);
-	err = sk->sk_prot->get_port(sk, inet->inet_num);
+	/* Transparent proxy wildcard listener: keep inet_num == 0 so
+	 * __inet_lookup_listener can find it via the wildcard port match.
+	 */
+	if (inet->inet_num || !inet_test_bit(TRANSPARENT, sk))
+		err = sk->sk_prot->get_port(sk, inet->inet_num);
+	else
+		err = 0;
 	if (!err) {
 		inet->inet_sport = htons(inet->inet_num);
 
