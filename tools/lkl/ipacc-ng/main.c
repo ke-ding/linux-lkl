@@ -1,0 +1,535 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <signal.h>
+#include <unistd.h>
+#include <lkl.h>
+#include <lkl_host.h>
+#include "main.h"
+#include "config.h"
+#include "netio.h"
+#include "log.h"
+#include "stats.h"
+#include "session.h"
+#include "tcp_hook.h"
+#include "lkl_proxy.h"
+#include "rate_ctl.h"
+
+struct ipacc_ctx *g_ctx;
+
+void ipacc_sig_handler(int signo)
+{
+	switch (signo) {
+	case SIGTERM:
+	case SIGINT:
+		g_ctx->sig.terminate = 1;
+		g_ctx->sig.running = 0;
+		break;
+	case SIGUSR1:
+		g_ctx->sig.stats = 1;
+		break;
+	}
+}
+
+static int ipacc_sig_init(void)
+{
+	struct sigaction sa;
+
+	memset(&sa, 0, sizeof(sa));
+	sa.sa_handler = ipacc_sig_handler;
+	sigemptyset(&sa.sa_mask);
+	sa.sa_flags = 0;
+
+	if (sigaction(SIGTERM, &sa, NULL) < 0) {
+		perror("sigaction(SIGTERM)");
+		return ERR_GENERIC;
+	}
+
+	if (sigaction(SIGINT, &sa, NULL) < 0) {
+		perror("sigaction(SIGINT)");
+		return ERR_GENERIC;
+	}
+
+	if (sigaction(SIGUSR1, &sa, NULL) < 0) {
+		perror("sigaction(SIGUSR1)");
+		return ERR_GENERIC;
+	}
+
+	return 0;
+}
+
+int ipacc_init(struct ipacc_ctx *ctx)
+{
+	char cmdline[256];
+
+	/* 1. Create netio backends */
+#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
+	if (ctx->cfg.test_mode) {
+		char wan_fd_str[16];
+
+		/* LAN: rawsock on TAP (created by test harness) */
+		ctx->lan_netio = ipacc_netio_create(ctx->cfg.net.lan_ifname,
+						    IO_MODE_RAWSOCK);
+		if (!ctx->lan_netio) {
+			ipacc_log(LOG_ERR, "Failed to create LAN netio on %s",
+				  ctx->cfg.net.lan_ifname);
+			goto err_none;
+		}
+
+		/* WAN: fd-based on socketpair fd from --wan-fd */
+		snprintf(wan_fd_str, sizeof(wan_fd_str), "%d",
+			 ctx->cfg.net.wan_fd);
+		ctx->wan_netio = ipacc_netio_create(wan_fd_str, IO_MODE_FD);
+		if (!ctx->wan_netio) {
+			ipacc_log(LOG_ERR, "Failed to create WAN netio on fd %d",
+				  ctx->cfg.net.wan_fd);
+			goto err_lan_netio;
+		}
+	} else
+#endif
+	{
+		ctx->lan_netio = ipacc_netio_create(ctx->cfg.net.lan_ifname,
+						    ctx->cfg.net.io_mode);
+		if (!ctx->lan_netio) {
+			ipacc_log(LOG_ERR, "Failed to create LAN netio on %s",
+				  ctx->cfg.net.lan_ifname);
+			goto err_none;
+		}
+
+		ctx->wan_netio = ipacc_netio_create(ctx->cfg.net.wan_ifname,
+						    ctx->cfg.net.io_mode);
+		if (!ctx->wan_netio) {
+			ipacc_log(LOG_ERR, "Failed to create WAN netio on %s",
+				  ctx->cfg.net.wan_ifname);
+			goto err_lan_netio;
+		}
+	}
+
+	/*
+	 * 2. Compute BDP-derived parameters before LKL boot.
+	 *    per_socket_buf   = clamp(2*BDP, 64KB, 256MB)
+	 *    rmem/wmem_max    = per_buf (enough to cover tcp_{r,w}mem max)
+	 *    tcp_wmem default = max(64K, per_buf/16)
+	 *    initcwnd         = BDP_mss / 16 (4 RTT convergence to pipe-full)
+	 *    limit_output_bytes = BDP (not 2*BDP — BBR pacing is primary TSQ)
+	 *    tcp_mem          = N * 3 * per_socket_buf pages (system-wide)
+	 *    kernel memory    = auto-calculated when lkl_memory_mb == 0
+	 */
+	{
+		uint64_t bdp, per_buf, tcp_pages, auto_mem_mb;
+		int n, initcwnd, ret;
+		char buf[256];
+
+		bdp = BDP_BYTES(ctx->cfg.rate.wan_bandwidth_bps,
+				ctx->cfg.rate.wan_rtt_ms);
+
+		per_buf = bdp * 2;
+		if (per_buf < SESS_BUF_MIN)
+			per_buf = SESS_BUF_MIN;
+		if (per_buf > SESS_BUF_MAX)
+			per_buf = SESS_BUF_MAX;
+		ctx->per_socket_buf = per_buf;
+
+		if (2 * bdp > SESS_BUF_MAX)
+			ipacc_log(LOG_WARN,
+				  "per-socket buffer capped at %lluMB: "
+				  "2*BDP=%.1fMB exceeds limit, "
+				  "single-flow throughput may be limited",
+				  (unsigned long long)(SESS_BUF_MAX >> 20),
+				  (double)(2 * bdp) / (1024.0 * 1024.0));
+
+		n = ctx->cfg.tcp.max_sessions;
+		tcp_pages = (uint64_t)n * 3 * per_buf / 4096;
+
+		/* Auto-calc kernel memory: tcp_mem_hi + 64MB base, min 64MB */
+		auto_mem_mb = (tcp_pages * 3 / 2 * 4096) / (1024 * 1024) + 64;
+		if (auto_mem_mb < 64)
+			auto_mem_mb = 64;
+		if (ctx->cfg.lkl_memory_mb == 0)
+			ctx->cfg.lkl_memory_mb = auto_mem_mb;
+
+		initcwnd = (int)(bdp / (1448ULL * 16));
+		if (initcwnd < 10)
+			initcwnd = 10;
+		if (initcwnd > 500)
+			initcwnd = 500;
+
+		ipacc_log(LOG_INFO,
+			  "BDP=%.2fMB per_socket_buf=%.2fMB "
+			  "max_sessions=%d initcwnd=%d "
+			  "tcp_mem=%llu/%llu/%llu pages kernel_mem=%lluMB",
+			  (double)bdp / (1024.0 * 1024.0),
+			  (double)per_buf / (1024.0 * 1024.0),
+			  n, initcwnd,
+			  (unsigned long long)(tcp_pages * 3 / 4),
+			  (unsigned long long)tcp_pages,
+			  (unsigned long long)(tcp_pages * 3 / 2),
+			  (unsigned long long)ctx->cfg.lkl_memory_mb);
+
+		if (auto_mem_mb > 2048)
+			ipacc_log(LOG_WARN,
+				  "auto-calc kernel memory %lluMB is large; "
+				  "consider reducing --max-sessions or "
+				  "setting --lkl-memory explicitly",
+				  (unsigned long long)auto_mem_mb);
+
+		/* 3. Initialize and start LKL kernel */
+		if (lkl_init(&lkl_host_ops) < 0) {
+			ipacc_log(LOG_ERR, "lkl_init failed");
+			goto err_wan_netio;
+		}
+
+		snprintf(cmdline, sizeof(cmdline), "mem=%lluM",
+			 (unsigned long long)ctx->cfg.lkl_memory_mb);
+		if (lkl_start_kernel(cmdline) < 0) {
+			ipacc_log(LOG_ERR, "lkl_start_kernel failed: %s",
+				  cmdline);
+			goto err_wan_netio;
+		}
+
+		/* Apply BDP-derived sysctl tunables.  Each setting below is
+		 * necessary for stable high-BDP operation with BBR.
+		 */
+		{
+			uint64_t max_buf = per_buf;
+
+			/* Raise SO_RCVBUF/SO_SNDBUF ceiling beyond the
+			 * kernel default (208 KB) so that per-socket
+			 * setsockopt(SO_{RCV,SND}BUF) can allocate
+			 * full BDP-sized buffers for window scaling.
+			 */
+			snprintf(buf, sizeof(buf), "%llu",
+				 (unsigned long long)max_buf);
+			ret = lkl_sysctl("net.core.rmem_max", buf);
+			if (ret < 0) {
+				ipacc_log(LOG_ERR,
+					  "sysctl net.core.rmem_max=%s failed (%d)", buf, ret);
+				goto err_lkl;
+			}
+			ret = lkl_sysctl("net.core.wmem_max", buf);
+			if (ret < 0) {
+				ipacc_log(LOG_ERR,
+					  "sysctl net.core.wmem_max=%s failed (%d)", buf, ret);
+				goto err_lkl;
+			}
+		}
+
+		/* Let TCP auto-tuning grow the receive window up
+		 * to per_buf so that the sender can fill the pipe
+		 * without being window-limited at high RTT.
+		 */
+		snprintf(buf, sizeof(buf), "4096 131072 %llu",
+			 (unsigned long long)per_buf);
+		ret = lkl_sysctl("net.ipv4.tcp_rmem", buf);
+		if (ret < 0) {
+			ipacc_log(LOG_ERR,
+				  "sysctl net.ipv4.tcp_rmem=%s failed (%d)", buf, ret);
+			goto err_lkl;
+		}
+
+		{
+			int wmem_def = (int)(per_buf / 16);
+
+			if (wmem_def < 65536)
+				wmem_def = 65536;
+			snprintf(buf, sizeof(buf), "4096 %d %llu",
+				 wmem_def, (unsigned long long)per_buf);
+		}
+		/* Set the default send buffer large enough so that
+		 * sockets that do not explicitly set SO_SNDBUF
+		 * (e.g. LAN-side accepted fds) are not send-
+		 * window-limited at the start.
+		 */
+		ret = lkl_sysctl("net.ipv4.tcp_wmem", buf);
+		if (ret < 0) {
+			ipacc_log(LOG_ERR,
+				  "sysctl net.ipv4.tcp_wmem=%s failed (%d)", buf, ret);
+			goto err_lkl;
+		}
+
+		/* Prevent cwnd from being reset after an idle period,
+		 * which would cause throughput collapse on request-
+		 * response workloads with intermittent silence.
+		 */
+		ret = lkl_sysctl("net.ipv4.tcp_slow_start_after_idle", "0");
+		if (ret < 0) {
+			ipacc_log(LOG_ERR,
+				  "sysctl net.ipv4.tcp_slow_start_after_idle=0 failed (%d)", ret);
+			goto err_lkl;
+		}
+
+		/* BBR requires per-packet timestamps for sub-ms RTT
+		 * measurement (RTTM).  Without timestamps BBR falls
+		 * back to coarse-grained RTT estimates and pacing
+		 * accuracy degrades significantly.  Also required
+		 * by RACK for loss detection.
+		 */
+		ret = lkl_sysctl("net.ipv4.tcp_timestamps", "1");
+		if (ret < 0) {
+			ipacc_log(LOG_ERR,
+				  "sysctl net.ipv4.tcp_timestamps=1 failed (%d)", ret);
+			goto err_lkl;
+		}
+
+		/* On high-RTT links a single lost segment forces a
+		 * full-window retransmit (potentially tens of MB
+		 * at large BDP) without SACK.  SACK lets the
+		 * receiver report which segments arrived, so only
+		 * the missing ones are resent.
+		 */
+		ret = lkl_sysctl("net.ipv4.tcp_sack", "1");
+		if (ret < 0) {
+			ipacc_log(LOG_ERR,
+				  "sysctl net.ipv4.tcp_sack=1 failed (%d)", ret);
+			goto err_lkl;
+		}
+
+		/* The kernel default RTO minimum (200 ms) can be
+		 * shorter than the base RTT on high-latency paths.
+		 * Normal RTT jitter then triggers spurious timeouts,
+		 * forcing unnecessary retransmissions and cwnd
+		 * collapse.  2000 ms provides headroom for RTTs
+		 * commonly seen on long-haul and satellite links.
+		 */
+		ret = lkl_sysctl("net.ipv4.tcp_rto_min", "2000");
+		if (ret < 0) {
+			ipacc_log(LOG_WARN,
+				  "sysctl net.ipv4.tcp_rto_min=2000 failed (%d)"
+				  " — ignoring, LKL may not support this knob", ret);
+		}
+
+		/* Start with a conservative initcwnd (BDP / 16) to
+		 * avoid overwhelming the WAN relay / delay buffer
+		 * with a large initial burst.  BBR exponentially
+		 * probes bandwidth during startup and converges to
+		 * pipe-full within ~4 RTT anyway.
+		 */
+		snprintf(buf, sizeof(buf), "%d", initcwnd);
+		ret = lkl_sysctl("net.ipv4.tcp_init_cwnd", buf);
+		if (ret < 0) {
+			ipacc_log(LOG_ERR,
+				  "sysctl net.ipv4.tcp_init_cwnd=%s failed (%d)", buf, ret);
+			goto err_lkl;
+		}
+
+		/* TSQ (TCP Small Queues) caps per-socket bytes
+		 * queued to the device.  BDP-sized limit lets BBR
+		 * build a full window without TSQ artificially
+		 * clamping the output rate.  BBR pacing is the
+		 * primary rate control; TSQ is a safety net.
+		 */
+		snprintf(buf, sizeof(buf), "%llu",
+			 (unsigned long long)bdp);
+		ret = lkl_sysctl("net.ipv4.tcp_limit_output_bytes", buf);
+		if (ret < 0) {
+			ipacc_log(LOG_ERR,
+				  "sysctl net.ipv4.tcp_limit_output_bytes=%s failed (%d)", buf, ret);
+			goto err_lkl;
+		}
+
+		/* System-wide TCP memory limit.  Each session has
+		 * 2 * per_buf (send + receive); with max_sessions
+		 * concurrent flows the total must accommodate
+		 * all of them simultaneously.
+		 * pressure/limit/high: pages at 4 KB granularity.
+		 */
+		snprintf(buf, sizeof(buf), "%llu %llu %llu",
+			 (unsigned long long)(tcp_pages * 3 / 4),
+			 (unsigned long long)tcp_pages,
+			 (unsigned long long)(tcp_pages * 3 / 2));
+		ret = lkl_sysctl("net.ipv4.tcp_mem", buf);
+		if (ret < 0) {
+			ipacc_log(LOG_ERR,
+				  "sysctl net.ipv4.tcp_mem=%s failed (%d)", buf, ret);
+			goto err_lkl;
+		}
+	}
+
+	/*
+	 * 4. Initialize rate control before creating netdevs.
+	 * Poll threads start as soon as lkl_netdev_add runs;
+	 * rate_ctl must be ready or adapter_rx will dereference
+	 * NULL rc->lock on incoming packets.
+	 */
+	if (ctx->cfg.rate.enabled) {
+		if (rate_ctl_init(&ctx->rate_ctl, &ctx->cfg.rate) < 0) {
+			ipacc_log(LOG_ERR, "rate_ctl_init failed");
+			goto err_lkl;
+		}
+	}
+
+	/* 5. Create LKL netdevs (creates poll threads, stores nd_id in ctx) */
+	if (!ipacc_netdev_create(ctx, ctx->lan_netio, NETIO_ROLE_LAN)) {
+		ipacc_log(LOG_ERR, "Failed to create LAN netdev");
+		goto err_rate_ctl;
+	}
+
+	if (!ipacc_netdev_create(ctx, ctx->wan_netio, NETIO_ROLE_WAN)) {
+		ipacc_log(LOG_ERR, "Failed to create WAN netdev");
+		goto err_rate_ctl;
+	}
+
+	/* 6. Register TCP hooks on both netdevs */
+	if (tcp_hook_register(ctx->lan_nd_id, TCP_HOOK_LAN) < 0) {
+		ipacc_log(LOG_ERR, "Failed to register LAN TCP hook");
+		goto err_lkl;
+	}
+
+	if (tcp_hook_register(ctx->wan_nd_id, TCP_HOOK_WAN) < 0) {
+		ipacc_log(LOG_ERR, "Failed to register WAN TCP hook");
+		goto err_lkl;
+	}
+
+	/* 7. Initialize proxy (epoll, listen sockets, session registry) */
+	if (lkl_proxy_init(ctx) < 0) {
+		ipacc_log(LOG_ERR, "lkl_proxy_init failed");
+		goto err_lkl;
+	}
+
+	/* 8. Bring interfaces UP */
+	if (lkl_if_up(lkl_netdev_get_ifindex(ctx->lan_nd_id)) < 0) {
+		ipacc_log(LOG_ERR, "Failed to bring LAN interface UP (nd_id=%d)",
+			  ctx->lan_nd_id);
+		goto err_proxy;
+	}
+
+	if (lkl_if_up(lkl_netdev_get_ifindex(ctx->wan_nd_id)) < 0) {
+		ipacc_log(LOG_ERR, "Failed to bring WAN interface UP (nd_id=%d)",
+			  ctx->wan_nd_id);
+		goto err_proxy;
+	}
+
+
+	/* 9. Mark running */
+	ctx->sig.running = 1;
+	ctx->lkl_ready = 1;
+
+	ipacc_log(LOG_INFO, "ipacc-ng initialized successfully");
+	return 0;
+
+err_proxy:
+	lkl_proxy_shutdown(ctx);
+err_rate_ctl:
+	rate_ctl_destroy(&ctx->rate_ctl);
+err_lkl:
+	lkl_sys_halt();
+err_wan_netio:
+	ipacc_netio_destroy(ctx->wan_netio);
+	ctx->wan_netio = NULL;
+err_lan_netio:
+	ipacc_netio_destroy(ctx->lan_netio);
+	ctx->lan_netio = NULL;
+err_none:
+	return ERR_GENERIC;
+}
+
+void ipacc_run(struct ipacc_ctx *ctx)
+{
+	while (ctx->sig.running) {
+		/* Handle proxy events (accept, relay, timeout) */
+		lkl_proxy_poll(ctx);
+
+		/* Drain rate control queue to WAN NIC */
+		if (ctx->cfg.rate.enabled)
+			rate_ctl_drain(&ctx->rate_ctl, ctx->wan_netio);
+
+		/* Check signal flags */
+		if (ctx->sig.terminate)
+			ipacc_shutdown(ctx);
+		if (ctx->sig.stats) {
+			ipacc_stats_dump(ctx);
+			ctx->sig.stats = 0;
+		}
+	}
+}
+
+void ipacc_shutdown(struct ipacc_ctx *ctx)
+{
+	int lan_nd_id = ctx->lan_nd_id;
+	int wan_nd_id = ctx->wan_nd_id;
+
+	ipacc_log(LOG_INFO, "shutting down...");
+
+	/* 1. Output final statistics BEFORE tearing anything down */
+	ipacc_stats_dump(ctx);
+
+	/* 2. Stop accept, clean up all sessions, close epoll */
+	lkl_proxy_shutdown(ctx);
+
+	/* 3. Unregister TCP hooks */
+	tcp_hook_unregister(lan_nd_id, TCP_HOOK_LAN);
+	tcp_hook_unregister(wan_nd_id, TCP_HOOK_WAN);
+
+	/* 4. Halt LKL kernel (triggers poll thread exit + netdev cleanup) */
+	lkl_sys_halt();
+
+	/* 5. Destroy rate control (free queue entries + lock) */
+	if (ctx->cfg.rate.enabled)
+		rate_ctl_destroy(&ctx->rate_ctl);
+
+	/* 6. Destroy netio backends (poll threads already exited) */
+	ipacc_netio_destroy(ctx->wan_netio);
+	ctx->wan_netio = NULL;
+	ipacc_netio_destroy(ctx->lan_netio);
+	ctx->lan_netio = NULL;
+
+	/* 7. Log completion */
+	ipacc_log(LOG_INFO, "shutdown complete");
+}
+
+int main(int argc, char **argv)
+{
+	int ret = 0;
+
+	/* 1. Allocate global context */
+	g_ctx = calloc(1, sizeof(*g_ctx));
+	if (!g_ctx) {
+		fprintf(stderr, "ipacc-ng: failed to allocate context\n");
+		return ERR_MEMORY;
+	}
+
+	/* 2. Parse command line and config file */
+	if (ipacc_cfg_parse(&g_ctx->cfg, argc, argv) < 0) {
+		fprintf(stderr, "ipacc-ng: configuration parse failed\n");
+		ret = ERR_CFG_PARSE;
+		goto err_exit;
+	}
+
+	/* 3. Validate configuration */
+	if (ipacc_cfg_validate(&g_ctx->cfg) < 0) {
+		fprintf(stderr, "ipacc-ng: configuration validation failed\n");
+		ret = ERR_CFG_VALIDATE;
+		goto err_exit;
+	}
+
+	/* 4. Initialize logging */
+	ipacc_log_init(g_ctx->cfg.log.level, g_ctx->cfg.log.path);
+
+	/* 5. Register signal handlers */
+	if (ipacc_sig_init() < 0) {
+		ipacc_log(LOG_ERR, "Failed to register signal handlers");
+		ret = ERR_GENERIC;
+		goto err_exit;
+	}
+
+	/* 6. Initialize all subsystems */
+	if (ipacc_init(g_ctx) < 0) {
+		ipacc_log(LOG_ERR, "Initialization failed, exiting");
+		ret = ERR_GENERIC;
+		goto err_exit;
+	}
+
+	/* 7. Run main event loop (blocks until shutdown) */
+	ipacc_run(g_ctx);
+
+	/* 8. Clean up and exit */
+	free(g_ctx);
+	g_ctx = NULL;
+
+	return 0;
+
+err_exit:
+	free(g_ctx);
+	g_ctx = NULL;
+	return ret;
+}
