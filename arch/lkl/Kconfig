@@ -176,3 +176,16 @@ config LKL_HOST_MEMMOVE
 	help
 	  Set to "y" if LKL should call the host memmove hook instead of
 	  performing memory moves manually.
+
+config LKL_TCP_PROXY
+	bool "LKL TCP proxy hook"
+	default n
+	help
+	  Enable LKL TCP proxy hook mechanism that intercepts TCP packets
+	  on the netdev RX path and sets pkt_type = PACKET_HOST for local
+	  delivery to proxy sockets.
+
+	  Each gateway uses two hooks (LAN + WAN netdev), enabling
+	  full-port transparent TCP proxying.
+
+	  If unsure, say N.
