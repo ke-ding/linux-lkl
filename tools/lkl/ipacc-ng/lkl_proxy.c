@@ -174,14 +174,16 @@ int wan_socket_setup(int fd, struct ipacc_ctx *ctx)
 		}
 	}
 
-	/* 5. Timestamps */
+	/* 5. Timestamps — LKL may not expose this via setsockopt,
+	 * but timestamps can be enabled globally via sysctl.
+	 */
 	{
 		int ret = lkl_sys_setsockopt(fd, LKL_IPPROTO_TCP, TCP_TIMESTAMP,
 					     (char *)&on, sizeof(on));
 		if (ret < 0) {
-			ipacc_log(LOG_ERR, "wan: setsockopt(TCP_TIMESTAMP) failed: %s",
+			ipacc_log(LOG_WARN, "wan: setsockopt(TCP_TIMESTAMP) failed: %s"
+				  " — ignoring, LKL may not support this knob",
 				  lkl_strerror(ret));
-			return -1;
 		}
 	}
 
@@ -626,19 +628,24 @@ static int proxy_accept(struct ipacc_ctx *ctx, int listen_fd)
 	uint16_t vlan_tpid = 0, vlan_tci = 0;
 	int ret;
 
+	ipacc_log(LOG_DEBUG, "accept: trying listen_fd=%d", listen_fd);
 	new_fd = lkl_sys_accept(listen_fd, (struct lkl_sockaddr *)&peer_addr,
 				&peer_addrlen);
 	if (new_fd < 0) {
-		if (new_fd == -LKL_EAGAIN || new_fd == -LKL_EWOULDBLOCK)
+		if (new_fd == -LKL_EAGAIN || new_fd == -LKL_EWOULDBLOCK) {
+			ipacc_log(LOG_DEBUG, "accept: EAGAIN on fd=%d", listen_fd);
 			return 0;  /* No more pending connections */
-		ipacc_log(LOG_WARN, "accept failed: %s",
-			  lkl_strerror(new_fd));
+		}
+		ipacc_log(LOG_WARN, "accept failed: %s (ret=%d) on fd=%d",
+			  lkl_strerror(new_fd), new_fd, listen_fd);
 		return new_fd;
 	}
-
 	/* Extract peer address (source of the original connection) */
 	orig_src_ip = peer_addr.sin_addr.lkl_s_addr;
 	orig_src_port = peer_addr.sin_port;
+
+	ipacc_log(LOG_DEBUG, "accept: new_fd=%d src=%08x:%d", new_fd,
+		  orig_src_ip, ntohs(orig_src_port));
 
 	/* Get local address (dummy LKL_INADDR_ANY:0 after TCP hook rewrite).
 	 * The actual destination is recovered from the MAC pending table.
@@ -1315,12 +1322,20 @@ int lkl_proxy_poll(struct ipacc_ctx *ctx)
 		return nfds;
 	}
 
+	if (nfds > 0)
+		ipacc_log(LOG_DEBUG, "epoll_wait: %d events", nfds);
+
 	for (i = 0; i < nfds; i++) {
 		int fd = (int)events[i].data;
 		uint32_t revents = events[i].events;
 
+		ipacc_log(LOG_DEBUG, "epoll event: fd=%d events=0x%x lan_listen=%d wan_listen=%d",
+			  fd, revents, ctx->lan_listen_fd, ctx->wan_listen_fd);
+
 		/* Listen socket event: accept new connection */
 		if (fd == ctx->lan_listen_fd || fd == ctx->wan_listen_fd) {
+			ipacc_log(LOG_DEBUG, "proxy_accept: fd=%d (role=%s)",
+				  fd, fd == ctx->lan_listen_fd ? "LAN" : "WAN");
 			proxy_accept(ctx, fd);
 			processed++;
 			continue;

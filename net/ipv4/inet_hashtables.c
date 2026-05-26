@@ -480,6 +480,39 @@ struct sock *__inet_lookup_listener(const struct net *net,
 	result = inet_lhash2_lookup(net, ilb2, skb, doff,
 				    saddr, sport, htonl(INADDR_ANY), hnum,
 				    dif, sdif);
+#ifdef CONFIG_IP_TRANSPARENT_PROXY
+	/*
+	 * Wildcard port transparent proxy lookup: match INADDR_ANY:0
+	 * listeners with IP_TRANSPARENT flag. This allows a single
+	 * listening socket to accept connections for any destination
+	 * port without port rewriting.
+	 */
+	if (!result && hnum) {
+		struct inet_listen_hashbucket *ilb_wild;
+		struct sock *sk_wild;
+		struct hlist_nulls_node *node;
+		struct inet_sock *inet_wild;
+
+		hash2 = ipv4_portaddr_hash(net, 0, 0);
+		ilb_wild = inet_lhash2_bucket(hashinfo, hash2);
+
+		spin_lock(&ilb_wild->lock);
+		sk_nulls_for_each(sk_wild, node, &ilb_wild->nulls_head) {
+			inet_wild = inet_sk(sk_wild);
+			if (net_eq(sock_net(sk_wild), net) &&
+			    inet_wild->inet_num == 0 &&
+			    inet_wild->inet_rcv_saddr == htonl(INADDR_ANY) &&
+			    inet_test_bit(TRANSPARENT, sk_wild) &&
+			    inet_sk_bound_dev_eq(net, sk_wild->sk_bound_dev_if,
+						 dif, sdif)) {
+				result = sk_wild;
+				spin_unlock(&ilb_wild->lock);
+				goto done;
+			}
+		}
+		spin_unlock(&ilb_wild->lock);
+	}
+#endif
 done:
 	if (IS_ERR(result))
 		return NULL;
