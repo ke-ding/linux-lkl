@@ -4,7 +4,6 @@
 #include <lkl.h>
 #include <lkl_host.h>
 #include <lkl/linux/in.h>
-#include <lkl/linux/tcp_scps_tp.h>
 #include <lkl/linux/eventpoll.h>
 #include <lkl/linux/if.h>
 #include <lkl/linux/tcp.h>
@@ -26,7 +25,7 @@
  * Not exported in LKL's userspace headers.
  */
 #define TCP_NODELAY	1
-#define TCP_CONGESTION	13
+
 #define TCP_SACK	23
 #define TCP_TIMESTAMP	24
 #define TCP_KEEPIDLE	4
@@ -120,11 +119,11 @@ int wan_socket_setup(int fd, struct ipacc_ctx *ctx)
 
 	/* 1. Congestion control */
 	{
-		int ret = lkl_sys_setsockopt(fd, LKL_IPPROTO_TCP, TCP_CONGESTION,
+		int ret = lkl_sys_setsockopt(fd, LKL_IPPROTO_TCP, LKL_TCP_CONGESTION,
 					     ctx->cfg.tcp.cc_algo,
 					     strlen(ctx->cfg.tcp.cc_algo) + 1);
 		if (ret < 0) {
-			ipacc_log(LOG_ERR, "wan: setsockopt(TCP_CONGESTION) failed: %s",
+			ipacc_log(LOG_ERR, "wan: setsockopt(LKL_TCP_CONGESTION) failed: %s",
 				  lkl_strerror(ret));
 			return -1;
 		}
@@ -274,13 +273,13 @@ int wan_socket_setup(int fd, struct ipacc_ctx *ctx)
 
 void wan_tcp_info_dump(int fd, struct ipacc_ctx *ctx)
 {
-	struct tcp_info info;
+	struct lkl_tcp_info info;
 	socklen_t info_len = sizeof(info);
 
 	memset(&info, 0, sizeof(info));
-	if (lkl_sys_getsockopt(fd, LKL_IPPROTO_TCP, TCP_INFO,
+	if (lkl_sys_getsockopt(fd, LKL_IPPROTO_TCP, LKL_TCP_INFO,
 			       (char *)&info, &info_len) < 0) {
-		ipacc_log(LOG_WARN, "wan_tcp_info: getsockopt(TCP_INFO) failed");
+		ipacc_log(LOG_WARN, "wan_tcp_info: getsockopt(LKL_TCP_INFO) failed");
 		return;
 	}
 
@@ -499,10 +498,10 @@ int lkl_proxy_init(struct ipacc_ctx *ctx)
 	}
 	{
 		int ret = lkl_sys_setsockopt(ctx->wan_listen_fd, LKL_IPPROTO_TCP,
-					     TCP_CONGESTION, ctx->cfg.tcp.cc_algo,
+					     LKL_TCP_CONGESTION, ctx->cfg.tcp.cc_algo,
 					     strlen(ctx->cfg.tcp.cc_algo) + 1);
 		if (ret < 0) {
-			ipacc_log(LOG_ERR, "wan: setsockopt(TCP_CONGESTION) failed: %s",
+			ipacc_log(LOG_ERR, "wan: setsockopt(LKL_TCP_CONGESTION) failed: %s",
 				  lkl_strerror(ret));
 			lkl_sys_close(ctx->wan_listen_fd);
 			lkl_sys_close(ctx->lan_listen_fd);

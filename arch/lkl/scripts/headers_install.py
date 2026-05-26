@@ -111,6 +111,7 @@ class Installer:
         self.find_headers("include/uapi/linux/uhid.h")
         self.find_headers("include/uapi/linux/mman.h")
         self.find_headers("include/uapi/linux/input-event-codes.h")
+        self.find_headers("include/uapi/linux/tcp.h")
 
         if 'LKL_INSTALL_ADDITIONAL_HEADERS' in os.environ:
             with open(os.environ['LKL_INSTALL_ADDITIONAL_HEADERS'], 'rU') as f:

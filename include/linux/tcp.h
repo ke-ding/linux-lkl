@@ -243,12 +243,6 @@ struct tcp_sock {
 		tcp_usec_ts : 1, /* TSval values in usec */
 		is_sack_reneg:1,    /* in recovery from loss with SACK reneg? */
 		is_cwnd_limited:1;/* forward progress limited by snd_cwnd? */
-#if IS_ENABLED(CONFIG_TCP_SCPS_TP)
-	u8	syn_scps_tp:1,	/* SYN includes SCPS-TP Option 20 */
-		scps_tp_enabled:1; /* SCPS-TP enabled on this socket */
-	u16	scps_tp_caps;	/* Local SCPS-TP capability bits */
-	u16	scps_tp_peer_caps; /* Peer SCPS-TP capability bits */
-#endif
 	__cacheline_group_end(tcp_sock_read_txrx);
 
 	/* RX read-mostly hotpath cache lines */
@@ -523,6 +517,12 @@ struct tcp_sock {
 	 */
 	struct request_sock __rcu *fastopen_rsk;
 	struct saved_syn *saved_syn;
+#if IS_ENABLED(CONFIG_TCP_SCPS_TP)
+	u8	syn_scps_tp:1,	/* SYN includes SCPS-TP Option 20 */
+		scps_tp_enabled:1; /* SCPS-TP enabled on this socket */
+	u16	scps_tp_caps;	/* Local SCPS-TP capability bits */
+	u16	scps_tp_peer_caps; /* Peer SCPS-TP capability bits */
+#endif
 };
 
 enum tsq_enum {
