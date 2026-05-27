@@ -86,8 +86,14 @@ static int netio_rawsock_open(struct ipacc_netio *nio, const char *ifname,
 
 	/* Set non-blocking */
 	flags = fcntl(fd, F_GETFL, 0);
-	if (flags >= 0)
-		fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+	if (flags >= 0) {
+		if (fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0)
+			ipacc_log(LOG_WARN, "rawsock: fcntl(F_SETFL) failed: %s",
+				  strerror(errno));
+	} else {
+		ipacc_log(LOG_WARN, "rawsock: fcntl(F_GETFL) failed: %s",
+			  strerror(errno));
+	}
 
 	rs = calloc(1, sizeof(*rs));
 	if (!rs) {

@@ -14,6 +14,8 @@ void ipacc_log_init(int level, const char *path)
 {
 	log_level = level;
 	log_lock = lkl_host_ops.mutex_alloc(1);
+	if (!log_lock)
+		fprintf(stderr, "ipacc-log: mutex_alloc failed, logging disabled\n");
 
 	if (path && path[0]) {
 		log_fp = fopen(path, "a");

@@ -44,6 +44,8 @@ void session_registry_init(struct session_registry *reg, int max_sessions)
 	reg->total_created = 0;
 	reg->total_failed = 0;
 	reg->lock = lkl_mutex_alloc(0);
+	if (!reg->lock)
+		ipacc_log(LOG_ERR, "session_registry: lkl_mutex_alloc failed");
 }
 
 void session_registry_destroy(struct session_registry *reg)
@@ -480,7 +482,8 @@ void session_epoll_mod(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 	ev.events = events;
 	ev.data = fd;
 
-	lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_MOD, fd, &ev);
+	if (lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_MOD, fd, &ev) < 0)
+		ipacc_log(LOG_WARN, "session_epoll_mod: epoll mod failed fd=%d", fd);
 }
 
 void mac_pending_init(struct mac_pending_table *tbl)
@@ -488,6 +491,8 @@ void mac_pending_init(struct mac_pending_table *tbl)
 	memset(tbl->entries, 0, sizeof(tbl->entries));
 	tbl->count = 0;
 	tbl->lock = lkl_mutex_alloc(0);
+	if (!tbl->lock)
+		ipacc_log(LOG_ERR, "mac_pending: lkl_mutex_alloc failed");
 }
 
 void mac_pending_destroy(struct mac_pending_table *tbl)

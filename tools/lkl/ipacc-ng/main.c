@@ -293,9 +293,9 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		 */
 		ret = lkl_sysctl("net.ipv4.tcp_rto_min", "2000");
 		if (ret < 0) {
-			ipacc_log(LOG_WARN,
-				  "sysctl net.ipv4.tcp_rto_min=2000 failed (%d)"
-				  " — ignoring, LKL may not support this knob", ret);
+			ipacc_log(LOG_ERR,
+				  "sysctl net.ipv4.tcp_rto_min=2000 failed (%d)", ret);
+			goto err_lkl;
 		}
 
 		/* Start with a conservative initcwnd (BDP / 16) to

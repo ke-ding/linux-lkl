@@ -42,7 +42,9 @@ static int netio_fd_open(struct ipacc_netio *nio, const char *ifname,
 			  raw_fd, errno);
 		return -1;
 	}
-	fcntl(raw_fd, F_SETFL, flags | O_NONBLOCK);
+	if (fcntl(raw_fd, F_SETFL, flags | O_NONBLOCK) < 0)
+		ipacc_log(LOG_WARN, "fd_ops: fcntl(F_SETFL) failed: %s",
+			  strerror(errno));
 
 	fd = calloc(1, sizeof(*fd));
 	if (!fd)

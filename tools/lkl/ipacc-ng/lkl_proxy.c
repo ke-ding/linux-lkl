@@ -181,9 +181,9 @@ int wan_socket_setup(int fd, struct ipacc_ctx *ctx)
 		int ret = lkl_sys_setsockopt(fd, LKL_IPPROTO_TCP, TCP_TIMESTAMP,
 					     (char *)&on, sizeof(on));
 		if (ret < 0) {
-			ipacc_log(LOG_WARN, "wan: setsockopt(TCP_TIMESTAMP) failed: %s"
-				  " — ignoring, LKL may not support this knob",
+			ipacc_log(LOG_ERR, "wan: setsockopt(TCP_TIMESTAMP) failed: %s",
 				  lkl_strerror(ret));
+			return -1;
 		}
 	}
 
@@ -650,7 +650,7 @@ static int proxy_accept(struct ipacc_ctx *ctx, int listen_fd)
 	/* Get local address (dummy LKL_INADDR_ANY:0 after TCP hook rewrite).
 	 * The actual destination is recovered from the MAC pending table.
 	 */
-	lkl_sys_getsockname(new_fd, (struct lkl_sockaddr *)&local_addr,
+	(void)lkl_sys_getsockname(new_fd, (struct lkl_sockaddr *)&local_addr,
 			    &local_addrlen);
 
 	/* Determine role: gw1 accepts on LAN, gw2 accepts on WAN */
@@ -709,11 +709,19 @@ static int proxy_accept(struct ipacc_ctx *ctx, int listen_fd)
 	}
 
 	/* Set non-blocking on the accepted fd */
-	proxy_make_nonblocking(new_fd);
+	if (proxy_make_nonblocking(new_fd) < 0)
+		ipacc_log(LOG_WARN, "accept: nonblocking failed fd=%d", new_fd);
 
 	/* Apply WAN optimizations for gw2's accepted WAN fd */
-	if (role == ACCEPT_ON_WAN)
-		wan_socket_setup(new_fd, ctx);
+	if (role == ACCEPT_ON_WAN) {
+		int _ret_wan = wan_socket_setup(new_fd, ctx);
+		if (_ret_wan < 0) {
+			ipacc_log(LOG_WARN, "accept: wan_socket_setup failed fd=%d", new_fd);
+			session_free(&ctx->sessions, sess);
+			lkl_sys_close(new_fd);
+			return -1;
+		}
+	}
 
 	/* Apply LAN socket buffer tuning for gw1's accepted LAN fd */
 	if (role == ACCEPT_ON_LAN) {
@@ -738,8 +746,9 @@ static int proxy_accept(struct ipacc_ctx *ctx, int listen_fd)
 		memset(&ev, 0, sizeof(ev));
 		ev.events = LKL_EPOLLIN;
 		ev.data = (__lkl__u64)new_fd;
-		lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_ADD, new_fd,
-				  &ev);
+		if (lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_ADD, new_fd,
+				  &ev) < 0)
+			ipacc_log(LOG_WARN, "accept: epoll add failed fd=%d", new_fd);
 	}
 
 	sess->state = SESS_ACCEPTING;
@@ -852,9 +861,18 @@ static int proxy_connect(struct ipacc_ctx *ctx, struct ipacc_session *sess)
 	}
 
 	/* Apply socket optimizations before connect for window scale negotiation */
-	if (sess->role == ACCEPT_ON_LAN)
-		wan_socket_setup(new_fd, ctx);
-	else {
+	if (sess->role == ACCEPT_ON_LAN) {
+		int _ret_ws = wan_socket_setup(new_fd, ctx);
+		if (_ret_ws < 0) {
+			ipacc_log(LOG_WARN, "proxy_connect: wan_socket_setup failed fd=%d", new_fd);
+			lkl_sys_close(new_fd);
+			if (sess->role == ACCEPT_ON_LAN)
+				sess->wan_fd = -1;
+			else
+				sess->lan_fd = -1;
+			return -1;
+		}
+	} else {
 		int buf_size = (int)ctx->per_socket_buf;
 		int on = 1;
 
@@ -867,7 +885,8 @@ static int proxy_connect(struct ipacc_ctx *ctx, struct ipacc_session *sess)
 	}
 
 	/* Set non-blocking for async connect */
-	proxy_make_nonblocking(new_fd);
+	if (proxy_make_nonblocking(new_fd) < 0)
+		ipacc_log(LOG_WARN, "proxy_connect: nonblocking failed fd=%d", new_fd);
 
 	/* Connect to original destination */
 	memset(&dst_addr, 0, sizeof(dst_addr));
@@ -887,8 +906,9 @@ static int proxy_connect(struct ipacc_ctx *ctx, struct ipacc_session *sess)
 		memset(&ev, 0, sizeof(ev));
 		ev.events = LKL_EPOLLIN;
 		ev.data = (__lkl__u64)new_fd;
-		lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_ADD, new_fd,
-				  &ev);
+		if (lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_ADD, new_fd,
+				  &ev) < 0)
+			ipacc_log(LOG_WARN, "accept: epoll add failed fd=%d", new_fd);
 
 		ipacc_log(LOG_DEBUG,
 			  "proxy_connect: immediate success fd=%d dst=%08x:%d",
@@ -904,8 +924,9 @@ static int proxy_connect(struct ipacc_ctx *ctx, struct ipacc_session *sess)
 		memset(&ev, 0, sizeof(ev));
 		ev.events = LKL_EPOLLOUT;
 		ev.data = (__lkl__u64)new_fd;
-		lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_ADD, new_fd,
-				  &ev);
+		if (lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_ADD, new_fd,
+				  &ev) < 0)
+			ipacc_log(LOG_WARN, "accept: epoll add failed fd=%d", new_fd);
 
 		ipacc_log(LOG_DEBUG,
 			  "proxy_connect: in-progress fd=%d dst=%08x:%d",
@@ -1048,7 +1069,7 @@ static int proxy_relay(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 			  "proxy_relay: EOF from fd=%d, shutting down to_fd=%d",
 			  from_fd, to_fd);
 
-		lkl_sys_shutdown(to_fd, SHUT_WR);
+		(void)lkl_sys_shutdown(to_fd, SHUT_WR);
 
 		/* Remove EPOLLIN from from_fd (no more data coming) */
 		session_epoll_mod(ctx, sess, from_fd, 0);
@@ -1282,12 +1303,14 @@ static void proxy_close_session(struct ipacc_ctx *ctx,
 		lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_DEL,
 				  sess->lan_fd, NULL);
 		lkl_sys_shutdown(sess->lan_fd, SHUT_RDWR);
+		lkl_sys_close(sess->lan_fd);
 	}
 
 	if (sess->wan_fd >= 0) {
 		lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_DEL,
 				  sess->wan_fd, NULL);
 		lkl_sys_shutdown(sess->wan_fd, SHUT_RDWR);
+		lkl_sys_close(sess->wan_fd);
 	}
 
 	/* session_free handles: hash removal, list removal, fd close,
@@ -1336,7 +1359,7 @@ int lkl_proxy_poll(struct ipacc_ctx *ctx)
 		if (fd == ctx->lan_listen_fd || fd == ctx->wan_listen_fd) {
 			ipacc_log(LOG_DEBUG, "proxy_accept: fd=%d (role=%s)",
 				  fd, fd == ctx->lan_listen_fd ? "LAN" : "WAN");
-			proxy_accept(ctx, fd);
+			(void)proxy_accept(ctx, fd);
 			processed++;
 			continue;
 		}
@@ -1355,7 +1378,7 @@ int lkl_proxy_poll(struct ipacc_ctx *ctx)
 			continue;
 		}
 
-		proxy_handle_session_event(ctx, sess, revents, fd);
+		(void)proxy_handle_session_event(ctx, sess, revents, fd);
 		processed++;
 	}
 
