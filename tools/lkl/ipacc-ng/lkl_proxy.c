@@ -163,29 +163,15 @@ int wan_socket_setup(int fd, struct ipacc_ctx *ctx)
 		}
 	}
 
-	/* 4. SACK */
-	{
-		int ret = lkl_sys_setsockopt(fd, LKL_IPPROTO_TCP, TCP_SACK,
-					     (char *)&on, sizeof(on));
-		if (ret < 0) {
-			ipacc_log(LOG_ERR, "wan: setsockopt(TCP_SACK) failed: %s",
-				  lkl_strerror(ret));
-			return -1;
-		}
-	}
-
-	/* 5. Timestamps — LKL may not expose this via setsockopt,
-	 * but timestamps can be enabled globally via sysctl.
+	/* 4. SACK — enabled globally via sysctl
+	 * (net.ipv4.tcp_sack), not settable per-socket
+	 * in modern kernels.
 	 */
-	{
-		int ret = lkl_sys_setsockopt(fd, LKL_IPPROTO_TCP, TCP_TIMESTAMP,
-					     (char *)&on, sizeof(on));
-		if (ret < 0) {
-			ipacc_log(LOG_ERR, "wan: setsockopt(TCP_TIMESTAMP) failed: %s",
-				  lkl_strerror(ret));
-			return -1;
-		}
-	}
+
+	/* 5. Timestamps — enabled globally via sysctl
+	 * (net.ipv4.tcp_timestamps), not settable per-socket
+	 * in modern kernels.
+	 */
 
 	/* 6. Disable Nagle */
 	{

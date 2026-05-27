@@ -291,10 +291,10 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		 * collapse.  2000 ms provides headroom for RTTs
 		 * commonly seen on long-haul and satellite links.
 		 */
-		ret = lkl_sysctl("net.ipv4.tcp_rto_min", "2000");
+		ret = lkl_sysctl("net.ipv4.tcp_rto_min_us", "2000000");
 		if (ret < 0) {
 			ipacc_log(LOG_ERR,
-				  "sysctl net.ipv4.tcp_rto_min=2000 failed (%d)", ret);
+				  "sysctl net.ipv4.tcp_rto_min_us=2000000 failed (%d)", ret);
 			goto err_lkl;
 		}
 
@@ -343,6 +343,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 				  "sysctl net.ipv4.tcp_mem=%s failed (%d)", buf, ret);
 			goto err_lkl;
 		}
+
 	}
 
 	/*
