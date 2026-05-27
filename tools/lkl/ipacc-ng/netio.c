@@ -197,7 +197,7 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 		if (adp->ctx->cfg.rate.enabled) {
 			int rc = rate_ctl_enqueue(&adp->ctx->rate_ctl, frame, frame_len,
 					      RATE_CTL_CLASS_TCP, adp->ctx->wan_netio);
-			if (rc < 0)
+			if (rc <= 0)
 				return rc; /* tell LKL TX was not accepted */
 		} else {
 			int rc = ipacc_netio_tx(adp->ctx->wan_netio,
