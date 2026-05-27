@@ -1,14 +1,22 @@
 #!/usr/bin/env python3
 """
-Targeted perf test: 800ms RTT, 0% loss, 100Mbps, skip rate_ctl, max 2 sessions.
+Gateway acceleration performance test over a simulated WAN link.
+
+Creates a pair of ipacc-ng gateways with a dedicated WAN veth pair
+between them, applies WAN parameters (bandwidth, RTT, loss, jitter)
+via wan_sim.sh (tc-netem + tc-ingress-police), and measures end-to-end
+iperf3 throughput through the transparent TCP proxy.
+
+Usage:
+  sudo ./perf_test.py --bw 100 --rtt 800 --loss 1 --jitter 10 --duration 30
 """
-import os, sys, json, re, time, signal, socket, shutil, argparse, subprocess, threading
+import os, sys, json, re, time, signal, socket, argparse, subprocess, threading
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
 TOOLS_LKL_DIR = SCRIPT_DIR.parent
 IPACC_BIN = TOOLS_LKL_DIR / "ipacc-ng" / "ipacc-ng"
-DELAY_RELAY = SCRIPT_DIR / "fixtures" / "delay_relay"
+WAN_SIM = SCRIPT_DIR / "fixtures" / "wan_sim.sh"
 
 RED = '\033[0;31m'; GREEN = '\033[0;32m'; YELLOW = '\033[1;33m'
 BLUE = '\033[0;34m'; CYAN = '\033[0;36m'; BOLD = '\033[1m'; NC = '\033[0m'
@@ -66,8 +74,10 @@ class ResourceMonitor:
 
 
 def cleanup_previous():
+    """Remove any leftover test resources."""
     ns_list = ["perf_client_ns", "perf_server_ns"]
-    veth_list = ["perf-v0", "perf-v1", "perf-v0-peer", "perf-v1-peer"]
+    veth_list = ["perf-v0", "perf-v1", "perf-v0-peer", "perf-v1-peer",
+                 "perf-wan0", "perf-wan1"]
     for sig in ["TERM", "KILL"]:
         run(["pkill", f"-{sig}", "ipacc-ng"], capture=True); time.sleep(0.3)
         run(["pkill", f"-{sig}", "-f", "delay_relay"], capture=True); time.sleep(0.3)
@@ -78,24 +88,39 @@ def cleanup_previous():
     time.sleep(0.5)
 
 
-def setup_network():
+def setup_network(bw_mbps, rtt_ms, loss_pct=0.0, jitter_ms=0):
+    """Create namespaces, LAN veth pairs, and a WAN veth pair with tc.
+
+    Topology:
+      client_ns (perf-v0-peer) <-> (perf-v0) gw1 (perf-wan0)
+         <-> (perf-wan1) gw2 (perf-v1) <-> (perf-v1-peer) server_ns
+
+    The WAN veth pair (perf-wan0 <-> perf-wan1) carries traffic
+    between the two gateways.  tc-netem + tc-police on these
+    interfaces simulate WAN delay, loss, jitter, and bandwidth.
+    """
     client_ns = "perf_client_ns"
     server_ns = "perf_server_ns"
-    client_veth = "perf-v0"
-    server_veth = "perf-v1"
+    client_lan = "perf-v0"
+    server_lan = "perf-v1"
     client_peer = "perf-v0-peer"
     server_peer = "perf-v1-peer"
+    wan_gw1 = "perf-wan0"
+    wan_gw2 = "perf-wan1"
     client_ip = "10.210.0.1"
     server_ip = "10.210.0.2"
 
+    # Namespaces
     run(["ip", "netns", "add", client_ns], capture=True)
     run(["ip", "netns", "add", server_ns], capture=True)
     run(["ip", "netns", "exec", client_ns, "ip", "link", "set", "lo", "up"], capture=True)
     run(["ip", "netns", "exec", server_ns, "ip", "link", "set", "lo", "up"], capture=True)
-    run(["ip", "link", "add", client_veth, "type", "veth", "peer", "name", client_peer], capture=True)
-    run(["ip", "link", "add", server_veth, "type", "veth", "peer", "name", server_peer], capture=True)
-    run(["ip", "link", "set", client_veth, "up"], capture=True)
-    run(["ip", "link", "set", server_veth, "up"], capture=True)
+
+    # LAN veth pairs
+    run(["ip", "link", "add", client_lan, "type", "veth", "peer", "name", client_peer], capture=True)
+    run(["ip", "link", "add", server_lan, "type", "veth", "peer", "name", server_peer], capture=True)
+    run(["ip", "link", "set", client_lan, "up"], capture=True)
+    run(["ip", "link", "set", server_lan, "up"], capture=True)
     run(["ethtool", "-K", client_peer, "tx", "off"], capture=True)
     run(["ethtool", "-K", server_peer, "tx", "off"], capture=True)
     run(["ip", "link", "set", client_peer, "netns", client_ns], capture=True)
@@ -105,67 +130,32 @@ def setup_network():
     run(["ip", "netns", "exec", server_ns, "ip", "addr", "add", f"{server_ip}/24", "dev", server_peer], capture=True)
     run(["ip", "netns", "exec", server_ns, "ip", "link", "set", server_peer, "up"], capture=True)
 
+    # WAN veth pair connecting the two gateways
+    run(["ip", "link", "add", wan_gw1, "type", "veth", "peer", "name", wan_gw2], capture=True)
+    run(["ip", "link", "set", wan_gw1, "up"], capture=True)
+    run(["ip", "link", "set", wan_gw2, "up"], capture=True)
+    run(["ethtool", "-K", wan_gw1, "tx", "off"], capture=True)
+    run(["ethtool", "-K", wan_gw2, "tx", "off"], capture=True)
+
+    # Apply tc WAN simulation on both ends of the WAN veth pair.
+    # netem: one-way delay + loss + jitter
+    # ingress police: bandwidth cap (tbf/htb are bypassed by veth)
+    step(f"WAN simulation: bw={bw_mbps}Mbps RTT={rtt_ms}ms loss={loss_pct}% jitter={jitter_ms}ms")
+    for iface in (wan_gw1, wan_gw2):
+        run([str(WAN_SIM), "setup", iface, str(bw_mbps), str(rtt_ms),
+             str(loss_pct), str(jitter_ms)], capture=True)
+
     info(f"Client: {client_ip} in ns {client_ns}")
     info(f"Server: {server_ip} in ns {server_ns}")
-    return client_ns, server_ns, client_veth, server_veth, client_peer, server_peer, client_ip, server_ip
+    return (client_ns, server_ns, client_lan, server_lan,
+            client_peer, server_peer, client_ip, server_ip,
+            wan_gw1, wan_gw2)
 
 
-class WANRelay:
-    def __init__(self, rtt_ms, jitter_ms=0, loss_pct=0.0):
-        self.rtt_ms = rtt_ms
-        self.jitter_ms = jitter_ms
-        self.loss_pct = loss_pct
-        self.sv_a = None
-        self.sv_b = None
-        self.relay_proc = None
-        self.gw1_fd = None
-        self.gw2_fd = None
-
-    def setup(self):
-        step(f"Creating WAN relay (RTT={self.rtt_ms}ms, loss={self.loss_pct}%, jitter={self.jitter_ms}ms)...")
-        self.sv_a = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
-        self.sv_b = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
-        BUF_SZ = 8 * 1024 * 1024
-        for s in (self.sv_a[0], self.sv_a[1], self.sv_b[0], self.sv_b[1]):
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, BUF_SZ)
-            s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, BUF_SZ)
-        gw1_sock, relay_a_sock = self.sv_a
-        relay_b_sock, gw2_sock = self.sv_b
-        self.gw1_fd = gw1_sock
-        self.gw2_fd = gw2_sock
-        if str(DELAY_RELAY).endswith('.py'):
-            cmd = [sys.executable, str(DELAY_RELAY),
-                   str(relay_a_sock.fileno()), str(relay_b_sock.fileno()),
-                   str(self.rtt_ms),
-                   "--jitter-ms", str(self.jitter_ms),
-                   "--loss-pct", str(self.loss_pct)]
-        else:
-            cmd = [str(DELAY_RELAY),
-                   str(relay_a_sock.fileno()), str(relay_b_sock.fileno()),
-                   str(self.rtt_ms)]
-        self.relay_proc = subprocess.Popen(
-            cmd, pass_fds=(relay_a_sock.fileno(), relay_b_sock.fileno()),
-            stderr=subprocess.PIPE, text=True)
-        relay_a_sock.close()
-        relay_b_sock.close()
-        time.sleep(0.3)
-        if self.relay_proc.poll() is not None:
-            stderr_out = self.relay_proc.stderr.read()
-            err(f"delay_relay failed: {stderr_out}")
-            return False
-        info(f"  delay_relay PID={self.relay_proc.pid}")
-        return True
-
-    def cleanup(self):
-        if self.relay_proc:
-            try: self.relay_proc.terminate()
-            except (ProcessLookupError, OSError): pass
-            try: self.relay_proc.wait(timeout=3)
-            except subprocess.TimeoutExpired: self.relay_proc.kill(); self.relay_proc.wait()
-        for sock in [self.gw1_fd, self.gw2_fd]:
-            if sock:
-                try: sock.close()
-                except OSError: pass
+def teardown_wan():
+    """Remove tc qdiscs from WAN veths (cleanup_previous deletes them)."""
+    for iface in ("perf-wan0", "perf-wan1"):
+        run([str(WAN_SIM), "teardown", iface], capture=True)
 
 
 class Gateway:
@@ -175,17 +165,19 @@ class Gateway:
         self.process = None
         self.pid = None
 
-    def start(self, lan_if, wan_fd, wan_bw, wan_rtt, max_sessions=128, extra_args=None):
-        cmd = [str(IPACC_BIN), "--test-mode",
-               "--lan", lan_if, "--wan-fd", str(wan_fd.fileno()),
+    def start(self, lan_if, wan_if, wan_bw, wan_rtt, max_sessions=128,
+              extra_args=None):
+        """Start ipacc-ng in rawsock mode (non-test), LAN + WAN on veth."""
+        cmd = [str(IPACC_BIN),
+               "--lan", lan_if, "--wan", wan_if,
+               "--io-mode", "rawsock",
                "--wan-bandwidth", str(wan_bw), "--wan-rtt", str(wan_rtt),
                "--log-level", "info", "--log-file", str(self.log_path),
                "--max-sessions", str(max_sessions)]
         if extra_args:
             cmd.extend(extra_args)
         self.process = subprocess.Popen(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            pass_fds=(wan_fd.fileno(),))
+            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         self.pid = self.process.pid
         return self._wait_ready()
 
@@ -205,20 +197,16 @@ class Gateway:
         err(f"{self.name} init timeout")
         return False
 
-    def stop(self, timeout=10):
-        if not self.process: return
-        try: self.process.terminate()
-        except (ProcessLookupError, OSError): return
-        try: self.process.wait(timeout=timeout)
-        except subprocess.TimeoutExpired: self.process.kill(); self.process.wait()
-
-    def is_running(self):
-        return self.process is not None and self.process.poll() is None
+    def stop(self):
+        if self.process:
+            try: self.process.terminate()
+            except (ProcessLookupError, OSError): pass
+            try: self.process.wait(timeout=10)
+            except subprocess.TimeoutExpired: self.process.kill(); self.process.wait()
 
     def read_log(self):
-        if self.log_path.exists():
-            return self.log_path.read_text()
-        return ""
+        try: return self.log_path.read_text()
+        except OSError: return ""
 
 
 def iperf3_server_start(netns, port=5201):
@@ -229,12 +217,7 @@ def iperf3_server_start(netns, port=5201):
 
 
 def iperf3_client_run(server_ip, netns, port=5201, duration=10, parallel=1, timeout=30):
-    """Run iperf3 client asynchronously and poll for completion.
-    Returns (ok, result_dict) where result_dict has keys throughput_mbps,
-    retransmits, and total_bytes parsed from the server's logfile.
-    This avoids subprocess pipe deadlocks on long-running tests."""
     server_log = f"/tmp/iperf3-perf-{port}.log"
-    # Truncate server log so we only see this test
     try: os.truncate(server_log, 0)
     except OSError: pass
 
@@ -246,27 +229,17 @@ def iperf3_client_run(server_ip, netns, port=5201, duration=10, parallel=1, time
         proc.wait(timeout=timeout)
     except subprocess.TimeoutExpired:
         proc.kill(); proc.wait()
-        # Even if client timed out, server log may have partial results
     return _iperf3_parse_server_log(server_log)
 
 
 def _iperf3_parse_server_log(logfile):
-    """Parse iperf3 server log for receiver summary line.
-    Returns (True, result_dict) or (False, error_dict)."""
     try:
         with open(logfile, "r") as f:
             lines = f.readlines()
     except OSError:
         return False, {"error": "cannot read server log"}
-    # Find the last "receiver" summary line
-    for line in reversed(lines):
-        if "receiver" in line:
-            # Parse the following fields: interval, transfer, bitrate
-            pass
-    # Fallback: find the last per-second line with non-zero bitrate
     total_bytes = 0
     total_seconds = 0
-    last_nonzero_bps = 0
     for line in lines:
         m = re.search(
             r'\[.*\]\s+([\d.]+)-([\d.]+)\s+sec\s+([\d.]+)\s+(K|M|G)?Bytes\s+([\d.]+)\s+(K|M|G)?bits/sec',
@@ -276,18 +249,11 @@ def _iperf3_parse_server_log(logfile):
             t1 = float(m.group(2))
             transfer = float(m.group(3))
             unit = m.group(4) or ""
-            bps = float(m.group(5))
-            bps_unit = m.group(6) or ""
             if unit == "K": transfer *= 1024
             elif unit == "M": transfer *= 1024 * 1024
             elif unit == "G": transfer *= 1024 * 1024 * 1024
-            if bps_unit == "K": bps *= 1000
-            elif unit == "M": bps *= 1_000_000
-            elif unit == "G": bps *= 1_000_000_000
             total_bytes += transfer
             total_seconds += (t1 - t0)
-            if transfer > 0:
-                last_nonzero_bps = bps
     if total_seconds == 0:
         return False, {"error": "no data in server log"}
     avg_bps = total_bytes * 8 / total_seconds if total_seconds > 0 else 0
@@ -295,8 +261,8 @@ def _iperf3_parse_server_log(logfile):
         "throughput_mbps": avg_bps / 1_000_000,
         "total_bytes": int(total_bytes),
         "duration_s": total_seconds,
-        "last_nonzero_mbps": last_nonzero_bps / 1_000_000,
     }
+
 
 def iperf3_get_throughput(result):
     if not result or "throughput_mbps" not in result:
@@ -325,12 +291,11 @@ def verify_connectivity(client_ns, client_peer, server_ip):
 
 
 def run_single_test(label, rtt, loss, wan_bw, duration, parallel, max_sessions,
-                    client_veth, server_veth, client_ns, server_ns,
+                    client_lan, server_lan, client_ns, server_ns,
                     client_peer, server_ip, tmpdir, extra_gw_args=None):
     """Run a single iperf3 transfer and return results dict."""
-    relay = WANRelay(rtt, 0, loss)
-    if not relay.setup():
-        return {"success": False, "error": "relay setup failed"}
+    wan_gw1 = "perf-wan0"
+    wan_gw2 = "perf-wan1"
 
     safe_label = label.replace(' ', '_').replace('/', '_')
     gw1_log = tmpdir / f"gw1_{safe_label}.log"
@@ -338,10 +303,10 @@ def run_single_test(label, rtt, loss, wan_bw, duration, parallel, max_sessions,
     gw1 = Gateway("gw1", str(gw1_log))
     gw2 = Gateway("gw2", str(gw2_log))
 
-    if not gw1.start(client_veth, relay.gw1_fd, wan_bw, rtt, max_sessions, extra_gw_args):
-        relay.cleanup(); return {"success": False, "error": "gw1 start failed"}
-    if not gw2.start(server_veth, relay.gw2_fd, wan_bw, rtt, max_sessions, extra_gw_args):
-        gw1.stop(); relay.cleanup(); return {"success": False, "error": "gw2 start failed"}
+    if not gw1.start(client_lan, wan_gw1, wan_bw, rtt, max_sessions, extra_gw_args):
+        return {"success": False, "error": "gw1 start failed"}
+    if not gw2.start(server_lan, wan_gw2, wan_bw, rtt, max_sessions, extra_gw_args):
+        gw1.stop(); return {"success": False, "error": "gw2 start failed"}
     time.sleep(0.5)
 
     port = 5201
@@ -377,10 +342,9 @@ def run_single_test(label, rtt, loss, wan_bw, duration, parallel, max_sessions,
     avg_rss = round(sum(rss_samples) / len(rss_samples), 2) if rss_samples else 0.0
     peak_rss = round(max(rss_samples), 2) if rss_samples else 0.0
 
-    gw1.stop(); gw2.stop(); relay.cleanup()
+    gw1.stop(); gw2.stop()
     time.sleep(0.5)
 
-    # Collect gateway logs for debugging
     gw1_log_text = gw1.read_log() if gw1_log.exists() else ""
     gw2_log_text = gw2.read_log() if gw2_log.exists() else ""
 
@@ -398,28 +362,27 @@ def run_single_test(label, rtt, loss, wan_bw, duration, parallel, max_sessions,
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Targeted perf test for 800ms RTT")
+    parser = argparse.ArgumentParser(
+        description="WAN performance test using tc for WAN simulation")
     parser.add_argument("--duration", type=int, default=30, help="iperf3 duration (s)")
     parser.add_argument("--parallel", type=int, default=1, help="iperf3 parallel streams")
     parser.add_argument("--max-sessions", type=int, default=2, help="max gateway sessions")
     parser.add_argument("--bw", type=int, default=100, help="WAN bandwidth (Mbps)")
     parser.add_argument("--rtt", type=int, default=800, help="WAN RTT (ms)")
+    parser.add_argument("--loss", type=float, default=0.0, help="WAN loss (pct)")
+    parser.add_argument("--jitter", type=int, default=0, help="WAN jitter (ms)")
     args = parser.parse_args()
 
-    if os.geteuid() != 0:
-        print("ERROR: must run as root", file=sys.stderr)
-        sys.exit(1)
-
-    if not IPACC_BIN.is_file():
-        print(f"ERROR: {IPACC_BIN} not found", file=sys.stderr)
-        sys.exit(1)
-
     header(f"Performance Test: RTT={args.rtt}ms, BW={args.bw}Mbps, "
+           f"loss={args.loss}%, jitter={args.jitter}ms, "
            f"P={args.parallel}, max_sessions={args.max_sessions}, rate_ctl=OFF")
 
     cleanup_previous()
-    client_ns, server_ns, client_veth, server_veth, client_peer, server_peer, \
-        client_ip, server_ip = setup_network()
+    time.sleep(0.3)
+
+    (client_ns, server_ns, client_lan, server_lan,
+     client_peer, server_peer, client_ip, server_ip,
+     wan_gw1, wan_gw2) = setup_network(args.bw, args.rtt, args.loss, args.jitter)
 
     verify_connectivity(client_ns, client_peer, server_ip)
 
@@ -430,20 +393,12 @@ def main():
     step(f"Running test: {label} (duration={args.duration}s)...")
 
     result = run_single_test(
-        label=label,
-        rtt=args.rtt,
-        loss=0.0,
-        wan_bw=args.bw,
-        duration=args.duration,
-        parallel=args.parallel,
-        max_sessions=args.max_sessions,
-        client_veth=client_veth,
-        server_veth=server_veth,
-        client_ns=client_ns,
-        server_ns=server_ns,
-        client_peer=client_peer,
-        server_ip=server_ip,
-        tmpdir=tmpdir,
+        label=label, rtt=args.rtt, loss=args.loss,
+        wan_bw=args.bw, duration=args.duration,
+        parallel=args.parallel, max_sessions=args.max_sessions,
+        client_lan=client_lan, server_lan=server_lan,
+        client_ns=client_ns, server_ns=server_ns,
+        client_peer=client_peer, server_ip=server_ip, tmpdir=tmpdir,
     )
 
     header("Results")
@@ -458,13 +413,12 @@ def main():
     if result["error"]:
         warn(f"Error: {result['error']}")
 
-    # Show gateway stats from logs
     for gw_name, gw_log in [("gw1", result["gw1_log"]), ("gw2", result["gw2_log"])]:
         if gw_log:
-            # Extract key BDP/tuning info
             for line in gw_log.splitlines():
-                if any(kw in line for kw in ["BDP", "buffer", "rmem", "wmem", "initcwnd", "sessions",
-                                              "throughput", "bytes", "error", "ERROR", "WARN"]):
+                if any(kw in line for kw in ["BDP", "buffer", "rmem", "wmem",
+                                              "initcwnd", "sessions", "throughput",
+                                              "bytes", "error", "ERROR", "WARN"]):
                     print(f"  [{gw_name}] {line.strip()[:120]}")
 
     if efficiency < 70:
@@ -477,6 +431,7 @@ def main():
             log_file.write_text(gw_log)
             print(f"    {log_file}")
 
+    teardown_wan()
     cleanup_previous()
     return 0 if efficiency >= 70 else 1
 
