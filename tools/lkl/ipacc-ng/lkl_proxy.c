@@ -1311,6 +1311,10 @@ static void proxy_close_session(struct ipacc_ctx *ctx,
 		lkl_sys_close(sess->wan_fd);
 	}
 
+	/* Aggregate per-session byte counters to global stats before freeing */
+	ctx->stats.bytes_tcp_lan2wan += sess->bytes_lan2wan;
+	ctx->stats.bytes_tcp_wan2lan += sess->bytes_wan2lan;
+
 	/* session_free handles: hash removal, list removal, fd close,
 	 * buffer free, struct free (all with proper locking).
 	 */

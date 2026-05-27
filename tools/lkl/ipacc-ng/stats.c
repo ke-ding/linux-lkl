@@ -21,6 +21,10 @@ void ipacc_stats_dump(struct ipacc_ctx *ctx)
 	}
 	lkl_mutex_unlock(ctx->sessions.lock);
 
+	/* Include bytes from already-closed sessions */
+	bytes_l2w += ctx->stats.bytes_tcp_lan2wan;
+	bytes_w2l += ctx->stats.bytes_tcp_wan2lan;
+
 	ipacc_log(LOG_INFO, "=== ipacc-ng Statistics ===");
 	ipacc_log(LOG_INFO, "Active Sessions: %d / %d (max)",
 		  ctx->sessions.count, ctx->sessions.max_sessions);

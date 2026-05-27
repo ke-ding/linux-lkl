@@ -410,6 +410,10 @@ void session_timeout_scan(struct ipacc_ctx *ctx,
 	list_for_each_entry_safe(sess, tmp, &dead_list, list) {
 		list_del(&sess->list);
 
+		/* Aggregate per-session byte counters to global stats */
+		ctx->stats.bytes_tcp_lan2wan += sess->bytes_lan2wan;
+		ctx->stats.bytes_tcp_wan2lan += sess->bytes_wan2lan;
+
 		/* Shutdown both fds before closing */
 		if (sess->lan_fd >= 0) {
 			lkl_sys_shutdown(sess->lan_fd, 2 /* SHUT_RDWR */);
