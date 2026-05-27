@@ -1,0 +1,150 @@
+#include <stdlib.h>
+#include <string.h>
+#include <lkl_host.h>
+#include "ipmac.h"
+#include "main.h"
+#include "log.h"
+
+static inline uint32_t ipmac_hash(uint32_t ip)
+{
+	/* Multiplicative hash: top 8 bits → 256 buckets */
+	return (ip * 0x9e370001UL) >> 24;
+}
+
+void ipmac_table_init(struct ipmac_table *tbl)
+{
+	int i;
+
+	for (i = 0; i < IPMAC_HASH_BUCKETS; i++)
+		INIT_HLIST_HEAD(&tbl->buckets[i]);
+
+	for (i = 0; i < IPMAC_CACHE_SIZE; i++)
+		tbl->cache.e[i] = NULL;
+
+	tbl->cache.clock_hand = 0;
+	tbl->count = 0;
+
+	tbl->lock = lkl_mutex_alloc(0);
+	if (!tbl->lock)
+		ipacc_log(LOG_ERR, "ipmac: lkl_mutex_alloc failed");
+}
+
+void ipmac_table_destroy(struct ipmac_table *tbl)
+{
+	int i;
+
+	if (tbl->lock) {
+		/* Free all entries */
+		lkl_mutex_lock(tbl->lock);
+		for (i = 0; i < IPMAC_HASH_BUCKETS; i++) {
+			struct hlist_node *n = tbl->buckets[i].first;
+
+			while (n) {
+				struct ipmac_entry *e = hlist_entry(n,
+					struct ipmac_entry, hnode);
+
+				n = n->next;
+				hlist_del(&e->hnode);
+				free(e);
+			}
+		}
+		tbl->count = 0;
+		lkl_mutex_unlock(tbl->lock);
+		lkl_mutex_free(tbl->lock);
+		tbl->lock = NULL;
+	}
+}
+
+/*
+ * ipmac_upsert - insert or update one (ip, mac) binding.  Caller holds lock.
+ */
+static void ipmac_upsert(struct ipmac_table *tbl, uint32_t ip,
+			 const uint8_t *mac, int has_vlan,
+			 uint16_t vlan_tpid, uint16_t vlan_tci)
+{
+	uint32_t bucket = ipmac_hash(ip);
+	struct ipmac_entry *e;
+
+	hlist_for_each_entry(e, &tbl->buckets[bucket], hnode) {
+		if (e->ip == ip) {
+			/* In-place update: cache pointers auto-see new MAC */
+			memcpy(e->mac, mac, 6);
+			e->has_vlan = has_vlan;
+			e->vlan_tpid = vlan_tpid;
+			e->vlan_tci = vlan_tci;
+			return;
+		}
+	}
+
+	/* Not found: allocate and insert at head */
+	e = calloc(1, sizeof(*e));
+	if (!e)
+		return;
+
+	INIT_HLIST_NODE(&e->hnode);
+	e->ip = ip;
+	memcpy(e->mac, mac, 6);
+	e->has_vlan = has_vlan;
+	e->vlan_tpid = vlan_tpid;
+	e->vlan_tci = vlan_tci;
+
+	hlist_add_head(&e->hnode, &tbl->buckets[bucket]);
+	tbl->count++;
+}
+
+void ipmac_update(struct ipmac_table *tbl,
+		  uint32_t src_ip, const uint8_t *smac,
+		  uint32_t dst_ip, const uint8_t *dmac,
+		  int has_vlan, uint16_t vlan_tpid, uint16_t vlan_tci)
+{
+	lkl_mutex_lock(tbl->lock);
+	ipmac_upsert(tbl, src_ip, smac, has_vlan, vlan_tpid, vlan_tci);
+	ipmac_upsert(tbl, dst_ip, dmac, has_vlan, vlan_tpid, vlan_tci);
+	lkl_mutex_unlock(tbl->lock);
+}
+
+int ipmac_lookup(struct ipmac_table *tbl, uint32_t ip,
+		 uint8_t *mac, int *has_vlan,
+		 uint16_t *vlan_tpid, uint16_t *vlan_tci)
+{
+	struct ipmac_cache *cache = (struct ipmac_cache *)&tbl->cache;
+	struct ipmac_entry *e;
+	uint32_t bucket;
+	int i;
+
+	/* 1. CLOCK cache scan (8 int compares, lock-free) */
+	for (i = 0; i < IPMAC_CACHE_SIZE; i++) {
+		e = cache->e[i];
+		if (e && e->ip == ip) {
+			cache->ref[i] = 1;
+			goto found;
+		}
+	}
+
+	/* 2. Cache miss: walk hash bucket (lock-free, entries never deleted) */
+	bucket = ipmac_hash(ip);
+	hlist_for_each_entry(e, &tbl->buckets[bucket], hnode) {
+		if (e->ip == ip) {
+			/* 3. Fill cache via CLOCK replacement */
+			int hand = cache->clock_hand;
+
+			while (cache->ref[hand]) {
+				cache->ref[hand] = 0;
+				hand = (hand + 1) % IPMAC_CACHE_SIZE;
+			}
+			cache->e[hand] = e;
+			cache->ref[hand] = 1;
+			cache->clock_hand = (hand + 1) % IPMAC_CACHE_SIZE;
+			goto found;
+		}
+	}
+
+	return 0;
+
+found:
+	memcpy(mac, e->mac, 6);
+	*has_vlan = e->has_vlan;
+	*vlan_tpid = e->vlan_tpid;
+	*vlan_tci = e->vlan_tci;
+	return 1;
+}

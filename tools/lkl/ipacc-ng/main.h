@@ -5,6 +5,7 @@
 #include "config.h"
 #include "netio.h"
 #include "session.h"
+#include "ipmac.h"
 #include "rate_ctl.h"
 #include "stats.h"
 
@@ -58,6 +59,7 @@ struct ipacc_ctx {
 	int			 epoll_fd;
 	struct session_registry  sessions;
 	struct mac_pending_table mac_pending;
+	struct ipmac_table	 ipmac;
 
 	/* Derived BDP values (computed once in ipacc_init) */
 	uint64_t		 per_socket_buf;

@@ -10,6 +10,7 @@
 #include "main.h"
 #include "log.h"
 #include "session.h"
+#include "ipmac.h"
 #include "lkl_proxy.h"
 
 #ifndef IFNAMSIZ
@@ -56,10 +57,7 @@ static void proxy_close_session(struct ipacc_ctx *ctx,
 static int proxy_make_nonblocking(int fd);
 static int mac_pending_lookup_by_src(struct mac_pending_table *tbl,
 				     uint32_t src_ip, uint16_t src_port,
-				     uint32_t *dst_ip, uint16_t *dst_port,
-				     uint8_t *smac, uint8_t *dmac,
-				     int *has_vlan, uint16_t *vlan_tpid,
-				     uint16_t *vlan_tci);
+				     uint32_t *dst_ip, uint16_t *dst_port);
 
 /* Set fd to non-blocking mode */
 static int proxy_make_nonblocking(int fd)
@@ -75,14 +73,11 @@ static int proxy_make_nonblocking(int fd)
 /*
  * Look up MAC pending table by source IP and source port only.
  * Called at accept time after dst has been rewritten to LKL_INADDR_ANY:0;
- * retrieves the original destination address and L2 metadata.
+ * retrieves the original destination address.
  */
 static int mac_pending_lookup_by_src(struct mac_pending_table *tbl,
 				     uint32_t src_ip, uint16_t src_port,
-				     uint32_t *dst_ip, uint16_t *dst_port,
-				     uint8_t *smac, uint8_t *dmac,
-				     int *has_vlan, uint16_t *vlan_tpid,
-				     uint16_t *vlan_tci)
+				     uint32_t *dst_ip, uint16_t *dst_port)
 {
 	int i;
 
@@ -96,11 +91,6 @@ static int mac_pending_lookup_by_src(struct mac_pending_table *tbl,
 		if (e->src_ip == src_ip && e->src_port == src_port) {
 			*dst_ip = e->dst_ip;
 			*dst_port = e->dst_port;
-			memcpy(smac, e->smac, 6);
-			memcpy(dmac, e->dmac, 6);
-			*has_vlan = e->has_vlan;
-			*vlan_tpid = e->vlan_tpid;
-			*vlan_tci = e->vlan_tci;
 			lkl_mutex_unlock(tbl->lock);
 			return 0;
 		}
@@ -582,6 +572,9 @@ int lkl_proxy_init(struct ipacc_ctx *ctx)
 	/* Initialize MAC pending table */
 	mac_pending_init(&ctx->mac_pending);
 
+	/* Initialize IP->MAC mapping table */
+	ipmac_table_init(&ctx->ipmac);
+
 	ipacc_log(LOG_INFO,
 		  "proxy initialized: lan_fd=%d wan_fd=%d epoll_fd=%d",
 		  ctx->lan_listen_fd, ctx->wan_listen_fd, ctx->epoll_fd);
@@ -609,9 +602,6 @@ static int proxy_accept(struct ipacc_ctx *ctx, int listen_fd)
 	int role;
 	uint32_t orig_src_ip, orig_dst_ip = 0;
 	uint16_t orig_src_port, orig_dst_port = 0;
-	uint8_t smac[6], dmac[6];
-	int has_vlan = 0;
-	uint16_t vlan_tpid = 0, vlan_tci = 0;
 	int ret;
 
 	ipacc_log(LOG_DEBUG, "accept: trying listen_fd=%d", listen_fd);
@@ -648,8 +638,7 @@ static int proxy_accept(struct ipacc_ctx *ctx, int listen_fd)
 	/* Recover original destination from MAC pending table */
 	ret = mac_pending_lookup_by_src(&ctx->mac_pending, orig_src_ip,
 					orig_src_port, &orig_dst_ip,
-					&orig_dst_port, smac, dmac,
-					&has_vlan, &vlan_tpid, &vlan_tci);
+					&orig_dst_port);
 	if (ret < 0) {
 		ipacc_log(LOG_WARN,
 			  "MAC pending lookup failed: src=%08x:%d role=%d",
@@ -675,11 +664,7 @@ static int proxy_accept(struct ipacc_ctx *ctx, int listen_fd)
 	sess->orig_src_port = orig_src_port;
 	sess->orig_dst_port = orig_dst_port;
 
-	memcpy(sess->orig_smac, smac, 6);
-	memcpy(sess->orig_dmac, dmac, 6);
-	sess->has_vlan = has_vlan;
-	sess->orig_vlan_tpid = vlan_tpid;
-	sess->orig_vlan_tci = vlan_tci;
+
 
 	sess->create_time = ipacc_time_ms();
 	sess->last_activity = sess->create_time;
@@ -1470,6 +1455,9 @@ void lkl_proxy_shutdown(struct ipacc_ctx *ctx)
 		lkl_sys_close(ctx->epoll_fd);
 		ctx->epoll_fd = -1;
 	}
+
+	/* Destroy IP->MAC mapping table */
+	ipmac_table_destroy(&ctx->ipmac);
 
 	/* Destroy session registry and MAC pending table */
 	session_registry_destroy(&ctx->sessions);

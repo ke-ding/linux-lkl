@@ -48,11 +48,6 @@ struct mac_pending_entry {
 	uint32_t	  dst_ip;
 	uint16_t	  src_port;
 	uint16_t	  dst_port;
-	uint8_t		  smac[6];
-	uint8_t		  dmac[6];
-	int		  has_vlan;
-	uint16_t	  vlan_tpid;
-	uint16_t	  vlan_tci;
 	uint64_t	  timestamp;
 	int		  used;
 };
@@ -65,16 +60,9 @@ struct mac_pending_table {
 
 /* Session hash table (for O(1) lookup per egress packet) */
 #define SESS_HASH_BUCKETS	4096
-#define SESS_CACHE_ENTRIES	3
 
 struct sess_hash_table {
 	struct hlist_head  buckets[SESS_HASH_BUCKETS];
-	struct {
-		struct ipacc_session *sess;
-		uint32_t	      src_ip, dst_ip;
-		uint16_t	      src_port, dst_port;
-		int		      lru_age;
-	} cache[SESS_CACHE_ENTRIES];
 };
 
 /* Proxy roles */
@@ -95,12 +83,6 @@ struct ipacc_session {
 	uint32_t	  orig_dst_ip;
 	uint16_t	  orig_src_port;
 	uint16_t	  orig_dst_port;
-
-	uint8_t		  orig_smac[6];
-	uint8_t		  orig_dmac[6];
-	int		  has_vlan;
-	uint16_t	  orig_vlan_tpid;
-	uint16_t	  orig_vlan_tci;
 
 	uint64_t	  create_time;
 	uint64_t	  last_activity;
@@ -140,18 +122,6 @@ struct ipacc_session *session_lookup_by_tuple(struct session_registry *reg,
 					      uint32_t dst_ip,
 					      uint16_t dst_port);
 
-/*
- * session_lookup_and_fill_mac - lock-safe lookup that copies MAC/VLAN data
- * while holding the registry lock.  Caller never dereferences a session
- * pointer outside the lock — avoids TOCTOU race with session_timeout_scan().
- * Returns 1 if found (fills smac/dmac/vlan fields), 0 if not found.
- */
-int session_lookup_and_fill_mac(struct session_registry *reg,
-				uint32_t src_ip, uint16_t src_port,
-				uint32_t dst_ip, uint16_t dst_port,
-				uint8_t smac[6], uint8_t dmac[6],
-				int *has_vlan, uint16_t *vlan_tpid,
-				uint16_t *vlan_tci);
 
 void session_hash_insert(struct session_registry *reg,
 			 struct ipacc_session *sess);
@@ -178,15 +148,7 @@ void session_epoll_mod(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 void mac_pending_init(struct mac_pending_table *tbl);
 void mac_pending_destroy(struct mac_pending_table *tbl);
 int  mac_pending_store(struct mac_pending_table *tbl,
-		       const struct five_tuple *tuple,
-		       const uint8_t *smac, const uint8_t *dmac,
-		       int has_vlan, uint16_t vlan_tpid,
-		       uint16_t vlan_tci);
+		       const struct five_tuple *tuple);
 void mac_pending_timeout(struct mac_pending_table *tbl, uint64_t now);
-int  mac_pending_lookup_tx(struct mac_pending_table *tbl,
-			   uint32_t dst_ip, uint16_t dst_port,
-			   uint8_t *smac, uint8_t *dmac,
-			   int *has_vlan, uint16_t *vlan_tpid,
-			   uint16_t *vlan_tci);
 
 #endif /* IPACC_SESSION_H */

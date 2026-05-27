@@ -12,6 +12,7 @@
 #include "main.h"
 #include "classify.h"
 #include "session.h"
+#include "ipmac.h"
 #include "rate_ctl.h"
 #include "log.h"
 
@@ -109,72 +110,41 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 		return 0;
 	}
 
-	/*
-	 * Copy MAC/VLAN data while the registry lock is held.  After this
-	 * call we hold no session pointer — all needed data is in local
-	 * variables, safe from concurrent session_timeout_scan().
-	 */
-		if (!session_lookup_and_fill_mac(&adp->ctx->sessions,
-						info.tuple.src_ip, info.tuple.src_port,
-						info.tuple.dst_ip, info.tuple.dst_port,
-						smac, dmac,
-						&has_vlan, &vlan_tpid, &vlan_tci)) {
-			/*
-			 * Handshake-phase fallback: session may not exist yet when
-			 * LKL sends SYN-ACK before proxy_accept creates the session.
-			 * Try the MAC pending table keyed by the TX packet's
-			 * destination (the original SYN sender).
-			 */
-			if (mac_pending_lookup_tx(&adp->ctx->mac_pending,
-						  info.tuple.dst_ip,
-						  info.tuple.dst_port,
-						  smac, dmac,
-						  &has_vlan, &vlan_tpid,
-						  &vlan_tci) < 0) {
-				{
-					uint32_t _dip = ntohl(info.tuple.dst_ip);
-					uint32_t _sip = ntohl(info.tuple.src_ip);
-					ipacc_log(LOG_WARN,
-						  "tx stale_drop role=%s syn=%d "
-						  "%u.%u.%u.%u:%u -> %u.%u.%u.%u:%u "
-						  "drop#=%lu",
-						  adp->role == NETIO_ROLE_LAN ? "LAN" : "WAN",
-						  info.is_syn,
-						  (_sip >> 24) & 0xff, (_sip >> 16) & 0xff,
-						  (_sip >> 8) & 0xff, _sip & 0xff,
-						  ntohs(info.tuple.src_port),
-						  (_dip >> 24) & 0xff, (_dip >> 16) & 0xff,
-						  (_dip >> 8) & 0xff, _dip & 0xff,
-						  ntohs(info.tuple.dst_port),
-						  adp->ctx->stats.tx_stale_drop);
-				}
-				adp->ctx->stats.tx_stale_drop++;
-				if (adp->role == NETIO_ROLE_LAN)
-					adp->ctx->stats.tx_stale_drop_lan++;
-				else
-					adp->ctx->stats.tx_stale_drop_wan++;
-				return 0;
-			}
-			if (info.is_syn) {
-				ipacc_log(LOG_DEBUG,
-					  "tx SYN MAC from pending: "
-					  "smac=%02x:%02x:%02x:%02x:%02x:%02x "
-					  "dmac=%02x:%02x:%02x:%02x:%02x:%02x",
-					  smac[0], smac[1], smac[2],
-					  smac[3], smac[4], smac[5],
-					  dmac[0], dmac[1], dmac[2],
-					  dmac[3], dmac[4], dmac[5]);
-			}
-		} else if (info.is_syn) {
-			ipacc_log(LOG_DEBUG,
-				  "tx SYN MAC from session: "
-				  "smac=%02x:%02x:%02x:%02x:%02x:%02x "
-				  "dmac=%02x:%02x:%02x:%02x:%02x:%02x",
-				  smac[0], smac[1], smac[2],
-				  smac[3], smac[4], smac[5],
-				  dmac[0], dmac[1], dmac[2],
-				  dmac[3], dmac[4], dmac[5]);
+	{
+		uint32_t _sip = ntohl(info.tuple.src_ip);
+		uint32_t _dip = ntohl(info.tuple.dst_ip);
+
+		if (!ipmac_lookup(&adp->ctx->ipmac, info.tuple.src_ip,
+				  smac, &has_vlan, &vlan_tpid, &vlan_tci)) {
+			ipacc_log(LOG_WARN,
+				  "tx ipmac miss src role=%s syn=%d "
+				  "%u.%u.%u.%u:%u -> %u.%u.%u.%u:%u",
+				  adp->role == NETIO_ROLE_LAN ? "LAN" : "WAN",
+				  info.is_syn,
+				  (_sip >> 24) & 0xff, (_sip >> 16) & 0xff,
+				  (_sip >> 8) & 0xff, _sip & 0xff,
+				  ntohs(info.tuple.src_port),
+				  (_dip >> 24) & 0xff, (_dip >> 16) & 0xff,
+				  (_dip >> 8) & 0xff, _dip & 0xff,
+				  ntohs(info.tuple.dst_port));
+			return 0;
 		}
+		if (!ipmac_lookup(&adp->ctx->ipmac, info.tuple.dst_ip,
+				  dmac, &has_vlan, &vlan_tpid, &vlan_tci)) {
+			ipacc_log(LOG_WARN,
+				  "tx ipmac miss dst role=%s syn=%d "
+				  "%u.%u.%u.%u:%u -> %u.%u.%u.%u:%u",
+				  adp->role == NETIO_ROLE_LAN ? "LAN" : "WAN",
+				  info.is_syn,
+				  (_sip >> 24) & 0xff, (_sip >> 16) & 0xff,
+				  (_sip >> 8) & 0xff, _sip & 0xff,
+				  ntohs(info.tuple.src_port),
+				  (_dip >> 24) & 0xff, (_dip >> 16) & 0xff,
+				  (_dip >> 8) & 0xff, _dip & 0xff,
+				  ntohs(info.tuple.dst_port));
+			return 0;
+		}
+	}
 	if (has_vlan) {
 		/* Reconstruct 18-byte VLAN-tagged Ethernet header */
 		memcpy(adp->vlan_frame, dmac, 6);
@@ -265,11 +235,16 @@ static int adapter_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 			if (info.is_syn) {
 				int ret;
 
-				ret = mac_pending_store(
-					&adp->ctx->mac_pending, &info.tuple,
-					info.smac, info.dmac,
-					info.has_vlan, info.vlan_tpid,
-					info.vlan_tci);
+				/* Update IP->MAC mapping for TX path */
+				ipmac_update(&adp->ctx->ipmac,
+					     info.tuple.src_ip, info.smac,
+					     info.tuple.dst_ip, info.dmac,
+					     info.has_vlan, info.vlan_tpid,
+					     info.vlan_tci);
+
+				/* Store 5-tuple in pending for proxy_accept dst recovery */
+				ret = mac_pending_store(&adp->ctx->mac_pending,
+							&info.tuple);
 				if (ret < 0) {
 					uint32_t _sip = ntohl(info.tuple.src_ip);
 					uint32_t _dip = ntohl(info.tuple.dst_ip);

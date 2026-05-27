@@ -37,8 +37,6 @@ void session_registry_init(struct session_registry *reg, int max_sessions)
 	INIT_LIST_HEAD(&reg->sessions);
 	for (i = 0; i < SESS_HASH_BUCKETS; i++)
 		INIT_HLIST_HEAD(&reg->hash.buckets[i]);
-	for (i = 0; i < SESS_CACHE_ENTRIES; i++)
-		reg->hash.cache[i].sess = NULL;
 	reg->count = 0;
 	reg->max_sessions = max_sessions;
 	reg->total_created = 0;
@@ -110,8 +108,6 @@ fail_unlock:
 
 void session_free(struct session_registry *reg, struct ipacc_session *sess)
 {
-	int i;
-
 	lkl_mutex_lock(reg->lock);
 
 	/* Remove from hash table if still linked */
@@ -120,12 +116,6 @@ void session_free(struct session_registry *reg, struct ipacc_session *sess)
 
 	/* Remove from session list */
 	list_del(&sess->list);
-
-	/* Remove from LRU cache (clear any slot pointing to this session) */
-	for (i = 0; i < SESS_CACHE_ENTRIES; i++) {
-		if (reg->hash.cache[i].sess == sess)
-			reg->hash.cache[i].sess = NULL;
-	}
 
 	reg->count--;
 
@@ -174,170 +164,29 @@ struct ipacc_session *session_lookup_by_tuple(struct session_registry *reg,
 {
 	struct ipacc_session *sess;
 	uint32_t hash;
-	int i;
-	int oldest_idx = 0;
-	int oldest_age = -1;
 
 	lkl_mutex_lock(reg->lock);
 
-	/* Try LRU cache first */
-	for (i = 0; i < SESS_CACHE_ENTRIES; i++) {
-		struct ipacc_session *cs = reg->hash.cache[i].sess;
-
-		if (!cs) {
-			/* Track first empty slot */
-			if (oldest_age == -1)
-				oldest_idx = i;
-			continue;
-		}
-
-		/* Age all valid entries (saturating add) */
-		if (reg->hash.cache[i].lru_age < INT_MAX)
-			reg->hash.cache[i].lru_age++;
-
-		/* Track the oldest entry for potential replacement */
-		if (reg->hash.cache[i].lru_age > oldest_age) {
-			oldest_age = reg->hash.cache[i].lru_age;
-			oldest_idx = i;
-		}
-
-		/* Check forward tuple match:
-		 * src_ip == orig_src_ip && dst_ip == orig_dst_ip
-		 */
-		if (reg->hash.cache[i].src_ip == src_ip &&
-		    reg->hash.cache[i].dst_ip == dst_ip &&
-		    reg->hash.cache[i].src_port == src_port &&
-		    reg->hash.cache[i].dst_port == dst_port) {
-			reg->hash.cache[i].lru_age = 0;
-			lkl_mutex_unlock(reg->lock);
-			return cs;
-		}
-	}
-
-	/* Cache miss: walk the hash bucket */
 	hash = sess_hash(src_ip, dst_ip, src_port, dst_port);
 	hlist_for_each_entry(sess, &reg->hash.buckets[hash], hnode) {
-		/* Forward tuple: src_ip==orig_src_ip && dst_ip==orig_dst_ip */
 		if (sess->orig_src_ip == src_ip &&
 		    sess->orig_dst_ip == dst_ip &&
 		    sess->orig_src_port == src_port &&
-		    sess->orig_dst_port == dst_port)
-			goto cache_insert;
-
-		/* Reverse tuple: src_ip==orig_dst_ip && dst_ip==orig_src_ip */
+		    sess->orig_dst_port == dst_port) {
+			lkl_mutex_unlock(reg->lock);
+			return sess;
+		}
 		if (sess->orig_src_ip == dst_ip &&
 		    sess->orig_dst_ip == src_ip &&
 		    sess->orig_src_port == dst_port &&
-		    sess->orig_dst_port == src_port)
-			goto cache_insert;
+		    sess->orig_dst_port == src_port) {
+			lkl_mutex_unlock(reg->lock);
+			return sess;
+		}
 	}
 
-	/* Not found */
 	lkl_mutex_unlock(reg->lock);
 	return NULL;
-
-cache_insert:
-	/* Insert/update cache entry: replace the oldest or first empty slot */
-	reg->hash.cache[oldest_idx].sess = sess;
-	reg->hash.cache[oldest_idx].src_ip = sess->orig_src_ip;
-	reg->hash.cache[oldest_idx].dst_ip = sess->orig_dst_ip;
-	reg->hash.cache[oldest_idx].src_port = sess->orig_src_port;
-	reg->hash.cache[oldest_idx].dst_port = sess->orig_dst_port;
-	reg->hash.cache[oldest_idx].lru_age = 0;
-	lkl_mutex_unlock(reg->lock);
-	return sess;
-}
-
-/*
- * session_lookup_and_fill_mac - lock-safe lookup that copies MAC/VLAN data
- * while holding the registry lock.  Caller never dereferences a session
- * pointer outside the lock — avoids TOCTOU race with session_timeout_scan().
- * Returns 1 if found (fills smac/dmac/vlan fields), 0 if not found.
- */
-int session_lookup_and_fill_mac(struct session_registry *reg,
-				uint32_t src_ip, uint16_t src_port,
-				uint32_t dst_ip, uint16_t dst_port,
-				uint8_t smac[6], uint8_t dmac[6],
-				int *has_vlan, uint16_t *vlan_tpid,
-				uint16_t *vlan_tci)
-{
-	struct ipacc_session *sess;
-	uint32_t hash;
-	int i;
-	int oldest_idx = 0;
-	int oldest_age = -1;
-
-	lkl_mutex_lock(reg->lock);
-
-	/* Try LRU cache first */
-	for (i = 0; i < SESS_CACHE_ENTRIES; i++) {
-		struct ipacc_session *cs = reg->hash.cache[i].sess;
-
-		if (!cs) {
-			if (oldest_age == -1)
-				oldest_idx = i;
-			continue;
-		}
-
-		if (reg->hash.cache[i].lru_age < INT_MAX)
-			reg->hash.cache[i].lru_age++;
-
-		if (reg->hash.cache[i].lru_age > oldest_age) {
-			oldest_age = reg->hash.cache[i].lru_age;
-			oldest_idx = i;
-		}
-
-		if (reg->hash.cache[i].src_ip == src_ip &&
-		    reg->hash.cache[i].dst_ip == dst_ip &&
-		    reg->hash.cache[i].src_port == src_port &&
-		    reg->hash.cache[i].dst_port == dst_port) {
-			reg->hash.cache[i].lru_age = 0;
-			sess = cs;
-			goto fill;
-		}
-	}
-
-	/* Cache miss: walk the hash bucket */
-	hash = sess_hash(src_ip, dst_ip, src_port, dst_port);
-	hlist_for_each_entry(sess, &reg->hash.buckets[hash], hnode) {
-		if (sess->orig_src_ip == src_ip &&
-		    sess->orig_dst_ip == dst_ip &&
-		    sess->orig_src_port == src_port &&
-		    sess->orig_dst_port == dst_port)
-			goto cache_insert;
-		if (sess->orig_src_ip == dst_ip &&
-		    sess->orig_dst_ip == src_ip &&
-		    sess->orig_src_port == dst_port &&
-		    sess->orig_dst_port == src_port)
-			goto cache_insert;
-	}
-
-	lkl_mutex_unlock(reg->lock);
-	return 0;
-
-cache_insert:
-	reg->hash.cache[oldest_idx].sess = sess;
-	reg->hash.cache[oldest_idx].src_ip = sess->orig_src_ip;
-	reg->hash.cache[oldest_idx].dst_ip = sess->orig_dst_ip;
-	reg->hash.cache[oldest_idx].src_port = sess->orig_src_port;
-	reg->hash.cache[oldest_idx].dst_port = sess->orig_dst_port;
-	reg->hash.cache[oldest_idx].lru_age = 0;
-
-fill:
-	/*
-	 * Copy MAC/VLAN fields while holding the lock.
-	 * Session stores MACs from incoming SYN. For TX, swap them:
-	 * we send TO the client (orig_smac) FROM the expected MAC
-	 * (orig_dmac).
-	 */
-	memcpy(smac, sess->orig_dmac, 6);
-	memcpy(dmac, sess->orig_smac, 6);
-	*has_vlan = sess->has_vlan;
-	*vlan_tpid = sess->orig_vlan_tpid;
-	*vlan_tci = sess->orig_vlan_tci;
-
-	lkl_mutex_unlock(reg->lock);
-	return 1;
 }
 
 struct ipacc_session *session_lookup_by_fd(struct session_registry *reg, int fd)
@@ -365,7 +214,6 @@ void session_timeout_scan(struct ipacc_ctx *ctx,
 	struct ipacc_session *sess, *tmp;
 	struct list_head dead_list;
 	uint64_t now;
-	int i;
 
 	INIT_LIST_HEAD(&dead_list);
 
@@ -392,11 +240,6 @@ void session_timeout_scan(struct ipacc_ctx *ctx,
 			hlist_del(&sess->hnode);
 		list_del(&sess->list);
 
-		/* Clear LRU cache entries pointing to this session */
-		for (i = 0; i < SESS_CACHE_ENTRIES; i++) {
-			if (reg->hash.cache[i].sess == sess)
-				reg->hash.cache[i].sess = NULL;
-		}
 		list_add_tail(&sess->list, &dead_list);
 		reg->count--;
 		reg->total_failed++;
@@ -508,17 +351,13 @@ void mac_pending_destroy(struct mac_pending_table *tbl)
 }
 
 int mac_pending_store(struct mac_pending_table *tbl,
-		      const struct five_tuple *tuple,
-		      const uint8_t *smac, const uint8_t *dmac,
-		      int has_vlan, uint16_t vlan_tpid,
-		      uint16_t vlan_tci)
+		      const struct five_tuple *tuple)
 {
 	int i;
 	int free_slot = -1;
 
 	lkl_mutex_lock(tbl->lock);
 
-	/* Scan entries: check for duplicate and track first free slot */
 	for (i = 0; i < MAC_PENDING_MAX; i++) {
 		if (!tbl->entries[i].used) {
 			if (free_slot < 0)
@@ -530,105 +369,37 @@ int mac_pending_store(struct mac_pending_table *tbl,
 		    tbl->entries[i].dst_ip == tuple->dst_ip &&
 		    tbl->entries[i].src_port == tuple->src_port &&
 		    tbl->entries[i].dst_port == tuple->dst_port) {
-			/* Full 4-tuple match: update MAC and timestamp */
-			memcpy(tbl->entries[i].smac, smac, 6);
-			memcpy(tbl->entries[i].dmac, dmac, 6);
-			tbl->entries[i].has_vlan = has_vlan;
-			tbl->entries[i].vlan_tpid = vlan_tpid;
-			tbl->entries[i].vlan_tci = vlan_tci;
+			/* Full 4-tuple match: update timestamp */
 			tbl->entries[i].timestamp = ipacc_time_ms();
 			lkl_mutex_unlock(tbl->lock);
 			return 0;
 		}
 
-		/*
-		 * src-only match (same client, different destination):
-		 * overwrite stale entry — the old connection closed and
-		 * the port was reused.  Leaving it would cause
-		 * mac_pending_lookup_by_src() to return the wrong dst.
-		 */
 		if (tbl->entries[i].src_ip == tuple->src_ip &&
 		    tbl->entries[i].src_port == tuple->src_port) {
 			tbl->entries[i].dst_ip = tuple->dst_ip;
 			tbl->entries[i].dst_port = tuple->dst_port;
-			memcpy(tbl->entries[i].smac, smac, 6);
-			memcpy(tbl->entries[i].dmac, dmac, 6);
-			tbl->entries[i].has_vlan = has_vlan;
-			tbl->entries[i].vlan_tpid = vlan_tpid;
-			tbl->entries[i].vlan_tci = vlan_tci;
 			tbl->entries[i].timestamp = ipacc_time_ms();
 			lkl_mutex_unlock(tbl->lock);
 			return 0;
 		}
 	}
 
-	/* No free slot */
 	if (free_slot < 0 || tbl->count >= MAC_PENDING_MAX) {
 		lkl_mutex_unlock(tbl->lock);
 		return -1;
 	}
 
-	/* Fill new entry */
 	tbl->entries[free_slot].src_ip = tuple->src_ip;
 	tbl->entries[free_slot].dst_ip = tuple->dst_ip;
 	tbl->entries[free_slot].src_port = tuple->src_port;
 	tbl->entries[free_slot].dst_port = tuple->dst_port;
-	memcpy(tbl->entries[free_slot].smac, smac, 6);
-	memcpy(tbl->entries[free_slot].dmac, dmac, 6);
-	tbl->entries[free_slot].has_vlan = has_vlan;
-	tbl->entries[free_slot].vlan_tpid = vlan_tpid;
-	tbl->entries[free_slot].vlan_tci = vlan_tci;
 	tbl->entries[free_slot].timestamp = ipacc_time_ms();
 	tbl->entries[free_slot].used = 1;
 	tbl->count++;
 
 	lkl_mutex_unlock(tbl->lock);
 	return 0;
-}
-
-/*
- * mac_pending_lookup_tx - TX fallback for handshake-phase TCP packets.
- *
- * When the TCP stack sends SYN-ACK (or RST) before the proxy session is
- * created, the session registry lookup in adapter_tx fails.  Fall back to
- * the MAC pending table using the outgoing packet's destination address
- * (the original SYN sender's IP:port) as the lookup key.
- *
- * Returns 0 on success (fills smac/dmac/vlan), -1 if not found.
- */
-int mac_pending_lookup_tx(struct mac_pending_table *tbl,
-			  uint32_t dst_ip, uint16_t dst_port,
-			  uint8_t *smac, uint8_t *dmac,
-			  int *has_vlan, uint16_t *vlan_tpid,
-			  uint16_t *vlan_tci)
-{
-	int i;
-
-	lkl_mutex_lock(tbl->lock);
-
-	for (i = 0; i < MAC_PENDING_MAX; i++) {
-		struct mac_pending_entry *e = &tbl->entries[i];
-
-		if (!e->used)
-			continue;
-		if (e->src_ip == dst_ip && e->src_port == dst_port) {
-			/*
-			 * Swap: incoming SYN's smac (client) is the TX
-			 * destination, and its dmac (the MAC that the
-			 * client sent to) is the TX source.
-			 */
-			memcpy(smac, e->dmac, 6);
-			memcpy(dmac, e->smac, 6);
-			*has_vlan = e->has_vlan;
-			*vlan_tpid = e->vlan_tpid;
-			*vlan_tci = e->vlan_tci;
-			lkl_mutex_unlock(tbl->lock);
-			return 0;
-		}
-	}
-
-	lkl_mutex_unlock(tbl->lock);
-	return -1;
 }
 
 void mac_pending_timeout(struct mac_pending_table *tbl, uint64_t now)
