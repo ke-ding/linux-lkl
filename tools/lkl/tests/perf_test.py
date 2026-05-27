@@ -275,18 +275,6 @@ def iperf3_get_retransmits(result):
     return result["end"].get("sum_sent", {}).get("retransmits", 0)
 
 
-def verify_connectivity(client_ns, client_peer, server_ip):
-    step("Verifying connectivity...")
-    r = run(["ip", "netns", "exec", client_ns, "ping", "-c", "3", "-W", "5",
-             server_ip], capture=True)
-    if r.returncode == 0:
-        for line in r.stdout.splitlines():
-            if "rtt min/avg/max" in line:
-                avg = line.split("=")[1].strip().split("/")[1]
-                info(f"  ICMP: OK (avg RTT={avg}ms)")
-                return True
-    warn("  ICMP: FAILED")
-    return False
 
 
 def run_single_test(label, rtt, loss, wan_bw, duration, parallel, max_sessions,
@@ -398,8 +386,6 @@ def main():
     (client_ns, server_ns, client_lan, server_lan,
      client_peer, server_peer, client_ip, server_ip,
      wan_gw1, wan_gw2) = setup_network(args.bw, args.rtt, args.loss, args.jitter)
-
-    verify_connectivity(client_ns, client_peer, server_ip)
 
     tmpdir = Path(f"/tmp/perf_test_{os.getpid()}")
     tmpdir.mkdir(parents=True, exist_ok=True)
