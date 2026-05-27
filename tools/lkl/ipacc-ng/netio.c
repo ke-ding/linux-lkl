@@ -295,32 +295,9 @@ static int adapter_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 		return 0;
 	}
 
-		/*
-		 * ARP: forward to peer for transparent client-server ARP AND
-		 * also inject into LKL for kernel neighbour resolution.
-		 */
-		if (ptype == PKT_ARP) {
-			/* Forward to peer */
-			if (adp->role == NETIO_ROLE_LAN) {
-				int rc = ipacc_netio_tx(adp->ctx->wan_netio, pkt, pkt_len);
-				if (rc >= 0)
-					adp->ctx->stats.bytes_non_tcp_lan2wan += pkt_len;
-			} else {
-				int rc = ipacc_netio_tx(adp->ctx->lan_netio, pkt, pkt_len);
-				if (rc >= 0)
-					adp->ctx->stats.bytes_non_tcp_wan2lan += pkt_len;
-			}
-
-			/* Inject into LKL for neighbour resolution */
-			if (cnt >= 1 && pkt_len <= (int)iov[0].iov_len) {
-				memcpy(iov[0].iov_base, pkt, pkt_len);
-				iov[0].iov_len = pkt_len;
-				return pkt_len;
-			}
-			return 0;
-		}
-
-		/* Non-TCP (non-ARP): forward directly, bypass LKL entirely */
+	/* Non-TCP: forward directly, bypass LKL entirely.
+	 * ARP also falls through here; interfaces are IFF_NOARP
+	 * so the kernel does not need neighbour resolution. */
 	if (adp->role == NETIO_ROLE_LAN) {
 		/* LAN -> WAN: pass through rate control if enabled */
 		if (adp->ctx->cfg.rate.enabled) {
@@ -419,6 +396,32 @@ struct lkl_netdev *ipacc_netdev_create(struct ipacc_ctx *ctx,
 		ctx->lan_nd_id = nd_id;
 	else
 		ctx->wan_nd_id = nd_id;
+
+	/* Set IFF_NOARP so the kernel skips neighbour resolution on this
+	 * interface.  TX packets will be sent without ARP lookups, and the
+	 * adapter_tx path handles MAC rewriting through the session table.
+	 */
+	{
+		int sock = lkl_sys_socket(LKL_AF_INET, LKL_SOCK_DGRAM, 0);
+
+		if (sock >= 0) {
+			struct ifreq ifr;
+
+			snprintf(ifr.ifr_name, IFNAMSIZ, "eth%d", nd_id);
+			if (lkl_sys_ioctl(sock, LKL_SIOCGIFFLAGS, (long)&ifr) == 0) {
+				ifr.ifr_flags |= IFF_NOARP;
+				if (lkl_sys_ioctl(sock, LKL_SIOCSIFFLAGS, (long)&ifr) < 0)
+					ipacc_log(LOG_WARN,
+						  "SIOCSIFFLAGS IFF_NOARP failed for eth%d: %s",
+						  nd_id, lkl_strerror(-errno));
+			} else {
+				ipacc_log(LOG_WARN,
+					  "SIOCGIFFLAGS failed for eth%d: %s",
+					  nd_id, lkl_strerror(-errno));
+			}
+			lkl_sys_close(sock);
+		}
+	}
 
 	ipacc_log(LOG_INFO, "netdev created: %s nd_id=%d role=%s",
 		  nio->ifname, nd_id,
