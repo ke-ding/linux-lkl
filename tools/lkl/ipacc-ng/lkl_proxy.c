@@ -977,7 +977,19 @@ static int proxy_relay(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 		return 0;
 	}
 
-	nread = lkl_sys_read(from_fd, (char *)buf, sizeof(buf));
+	/* Limit read to available session-buffer space so that a full
+	 * EAGAIN on the write side never overflows the buffer.
+	 */
+	{
+		int read_max = (int)sizeof(buf);
+		int buf_avail = sess->buf[buf_dir].cap - sess->buf[buf_dir].len;
+
+		if (read_max > buf_avail)
+			read_max = buf_avail;
+		if (read_max <= 0)
+			return 0;
+		nread = lkl_sys_read(from_fd, (char *)buf, read_max);
+	}
 
 	if (nread > 0) {
 		nwritten = lkl_sys_write(to_fd, (const char *)buf, nread);
