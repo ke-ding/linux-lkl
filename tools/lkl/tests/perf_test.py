@@ -79,13 +79,13 @@ def cleanup_previous():
     veth_list = ["perf-v0", "perf-v1", "perf-v0-peer", "perf-v1-peer",
                  "perf-wan0", "perf-wan1"]
     for sig in ["TERM", "KILL"]:
-        run(["pkill", f"-{sig}", "ipacc-ng"], capture=True); time.sleep(0.3)
-        run(["pkill", f"-{sig}", "-f", "delay_relay"], capture=True); time.sleep(0.3)
+        run(["pkill", f"-{sig}", "ipacc-ng"], capture=True)
+        run(["pkill", f"-{sig}", "-f", "delay_relay"], capture=True)
+    time.sleep(0.3)
     for ns in ns_list:
         run(["ip", "netns", "del", ns], capture=True)
     for dev in veth_list:
         run(["ip", "link", "del", dev], capture=True)
-    time.sleep(0.5)
 
 
 def setup_network(bw_mbps, rtt_ms, loss_pct=0.0, jitter_ms=0):
@@ -201,7 +201,7 @@ class Gateway:
         if self.process:
             try: self.process.terminate()
             except (ProcessLookupError, OSError): pass
-            try: self.process.wait(timeout=10)
+            try: self.process.wait(timeout=3)
             except subprocess.TimeoutExpired: self.process.kill(); self.process.wait()
 
     def read_log(self):
@@ -213,10 +213,9 @@ def iperf3_server_start(netns, port=5201):
     run(["ip", "netns", "exec", netns, "iperf3", "-s", "-p", str(port),
          "--daemon", "--logfile", f"/tmp/iperf3-perf-{port}.log"],
         capture=True, timeout=3)
-    time.sleep(0.3)
 
 
-def iperf3_client_run(server_ip, netns, port=5201, duration=10, parallel=1, timeout=30):
+def iperf3_client_run(server_ip, netns, port=5201, duration=10, parallel=1, timeout=60):
     server_log = f"/tmp/iperf3-perf-{port}.log"
     try: os.truncate(server_log, 0)
     except OSError: pass
@@ -303,11 +302,25 @@ def run_single_test(label, rtt, loss, wan_bw, duration, parallel, max_sessions,
     gw1 = Gateway("gw1", str(gw1_log))
     gw2 = Gateway("gw2", str(gw2_log))
 
-    if not gw1.start(client_lan, wan_gw1, wan_bw, rtt, max_sessions, extra_gw_args):
-        return {"success": False, "error": "gw1 start failed"}
-    if not gw2.start(server_lan, wan_gw2, wan_bw, rtt, max_sessions, extra_gw_args):
+    # Start gateways in parallel — each boots an independent LKL kernel
+    start_results = {}
+
+    def _start_gw1():
+        start_results["gw1"] = gw1.start(client_lan, wan_gw1, wan_bw, rtt,
+                                         max_sessions, extra_gw_args)
+    def _start_gw2():
+        start_results["gw2"] = gw2.start(server_lan, wan_gw2, wan_bw, rtt,
+                                         max_sessions, extra_gw_args)
+
+    t1 = threading.Thread(target=_start_gw1, name="gw1-start")
+    t2 = threading.Thread(target=_start_gw2, name="gw2-start")
+    t1.start(); t2.start()
+    t1.join(); t2.join()
+
+    if not start_results.get("gw1"):
+        gw2.stop(); return {"success": False, "error": "gw1 start failed"}
+    if not start_results.get("gw2"):
         gw1.stop(); return {"success": False, "error": "gw2 start failed"}
-    time.sleep(0.5)
 
     port = 5201
     iperf3_server_start(server_ns, port)
@@ -331,7 +344,7 @@ def run_single_test(label, rtt, loss, wan_bw, duration, parallel, max_sessions,
 
     ok, result = iperf3_client_run(server_ip, client_ns, port=port,
                                    duration=duration, parallel=parallel,
-                                   timeout=duration + 180)
+                                   timeout=duration + 60)
 
     stop_sampling.set()
     sampler.join(timeout=2)
@@ -342,8 +355,11 @@ def run_single_test(label, rtt, loss, wan_bw, duration, parallel, max_sessions,
     avg_rss = round(sum(rss_samples) / len(rss_samples), 2) if rss_samples else 0.0
     peak_rss = round(max(rss_samples), 2) if rss_samples else 0.0
 
-    gw1.stop(); gw2.stop()
-    time.sleep(0.5)
+    # Stop gateways in parallel
+    t1 = threading.Thread(target=gw1.stop, name="gw1-stop")
+    t2 = threading.Thread(target=gw2.stop, name="gw2-stop")
+    t1.start(); t2.start()
+    t1.join(); t2.join()
 
     gw1_log_text = gw1.read_log() if gw1_log.exists() else ""
     gw2_log_text = gw2.read_log() if gw2_log.exists() else ""
@@ -378,7 +394,6 @@ def main():
            f"P={args.parallel}, max_sessions={args.max_sessions}, rate_ctl=OFF")
 
     cleanup_previous()
-    time.sleep(0.3)
 
     (client_ns, server_ns, client_lan, server_lan,
      client_peer, server_peer, client_ip, server_ip,

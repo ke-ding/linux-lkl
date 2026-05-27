@@ -187,14 +187,12 @@ def cleanup_previous():
     for sig in ["TERM", "KILL"]:
         run(["pkill", f"-{sig}", "ipacc-ng"], capture=True, check=False)
         run(["pkill", f"-{sig}", "-f", "delay_relay"], capture=True, check=False)
-        time.sleep(0.3)
+    time.sleep(0.3)
 
     for ns in ns_list:
         run(["ip", "netns", "del", ns], capture=True, check=False)
     for dev in veth_list:
         run(["ip", "link", "del", dev], capture=True, check=False)
-
-    time.sleep(0.5)
 
 
 # ---------------------------------------------------------------------------
@@ -365,7 +363,7 @@ class Gateway:
         err(f"{self.name} init timeout")
         return False
 
-    def stop(self, timeout=10):
+    def stop(self, timeout=3):
         if not self.process:
             return
         try:
@@ -406,7 +404,7 @@ def iperf3_server_start(netns: str, port: int = 5201):
 
 def iperf3_client_run(server_ip: str, netns: str, port: int = 5201,
                       duration: int = 10, reverse: bool = False,
-                      parallel: int = 1, timeout: int = 30) -> Tuple[bool, dict]:
+                      parallel: int = 1, timeout: int = 60) -> Tuple[bool, dict]:
     cmd = ["ip", "netns", "exec", netns, "iperf3", "-c", server_ip,
            "-p", str(port), "-t", str(duration), "-J", "-P", str(parallel)]
     if reverse:
@@ -577,13 +575,28 @@ class PerfRunner:
         gw1 = Gateway("gw1", str(gw1_log))
         gw2 = Gateway("gw2", str(gw2_log))
 
-        if not gw1.start(self.client_veth, relay.gw1_fd, wan_bw, rtt,
-                         extra_args=extra_gw_args):
+        # Parallel gateway start — each boots an independent LKL kernel
+        start_results = {}
+
+        def _start_gw1():
+            start_results["gw1"] = gw1.start(self.client_veth, relay.gw1_fd,
+                                             wan_bw, rtt,
+                                             extra_args=extra_gw_args)
+        def _start_gw2():
+            start_results["gw2"] = gw2.start(self.server_veth, relay.gw2_fd,
+                                             wan_bw, rtt,
+                                             extra_args=extra_gw_args)
+
+        t1 = threading.Thread(target=_start_gw1, name="gw1-start")
+        t2 = threading.Thread(target=_start_gw2, name="gw2-start")
+        t1.start(); t2.start()
+        t1.join(); t2.join()
+
+        if not start_results.get("gw1"):
             relay.cleanup()
             pr.error_msg = "gw1 start failed"
             return pr
-        if not gw2.start(self.server_veth, relay.gw2_fd, wan_bw, rtt,
-                         extra_args=extra_gw_args):
+        if not start_results.get("gw2"):
             gw1.stop()
             relay.cleanup()
             pr.error_msg = "gw2 start failed"
@@ -617,7 +630,7 @@ class PerfRunner:
         ok, result = iperf3_client_run(
             self.server_ip, self.client_ns, port=port,
             duration=duration, parallel=parallel,
-            timeout=duration + 30,
+            timeout=duration + 60,
         )
 
         stop_sampling.set()
@@ -638,8 +651,11 @@ class PerfRunner:
         elif pr.throughput_mbps == 0.0:
             pr.error_msg = "iperf3 OK but 0 Mbps — connection failed or RST"
 
-        gw2.stop()
-        gw1.stop()
+        # Parallel gateway stop
+        t1 = threading.Thread(target=gw2.stop, name="gw2-stop")
+        t2 = threading.Thread(target=gw1.stop, name="gw1-stop")
+        t1.start(); t2.start()
+        t1.join(); t2.join()
         relay.cleanup()
         time.sleep(0.5)
         return pr
