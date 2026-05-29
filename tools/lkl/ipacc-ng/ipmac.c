@@ -7,8 +7,12 @@
 
 static inline uint32_t ipmac_hash(uint32_t ip)
 {
-	/* Multiplicative hash: top 8 bits → 256 buckets */
-	return (ip * 0x9e370001UL) >> 24;
+	/* Multiplicative hash: top 8 bits → 256 buckets.
+	 * Use 32-bit unsigned (U) not unsigned-long (UL) so the multiply
+	 * stays 32-bit on LP64 platforms (x86-64, ARM64, RISC-V 64, etc.),
+	 * keeping the result in [0, 255].
+	 */
+	return (uint32_t)(ip * 0x9e370001U) >> 24;
 }
 
 void ipmac_table_init(struct ipmac_table *tbl)
