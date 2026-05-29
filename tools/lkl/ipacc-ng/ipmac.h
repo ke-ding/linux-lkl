@@ -25,7 +25,6 @@ struct ipmac_cache {
 struct ipmac_table {
 	struct hlist_head buckets[IPMAC_HASH_BUCKETS];
 	struct ipmac_cache cache;
-	struct lkl_mutex  *lock;
 	int               count;
 };
 

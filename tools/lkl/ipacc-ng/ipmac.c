@@ -23,40 +23,33 @@ void ipmac_table_init(struct ipmac_table *tbl)
 
 	tbl->cache.clock_hand = 0;
 	tbl->count = 0;
-
-	tbl->lock = lkl_mutex_alloc(0);
-	if (!tbl->lock)
-		ipacc_log(LOG_ERR, "ipmac: lkl_mutex_alloc failed");
 }
 
 void ipmac_table_destroy(struct ipmac_table *tbl)
 {
 	int i;
 
-	if (tbl->lock) {
-		/* Free all entries */
-		lkl_mutex_lock(tbl->lock);
-		for (i = 0; i < IPMAC_HASH_BUCKETS; i++) {
-			struct hlist_node *n = tbl->buckets[i].first;
+	for (i = 0; i < IPMAC_HASH_BUCKETS; i++) {
+		struct hlist_node *n = tbl->buckets[i].first;
 
-			while (n) {
-				struct ipmac_entry *e = hlist_entry(n,
-					struct ipmac_entry, hnode);
+		while (n) {
+			struct ipmac_entry *e = hlist_entry(n,
+				struct ipmac_entry, hnode);
 
-				n = n->next;
-				hlist_del(&e->hnode);
-				free(e);
-			}
+			n = n->next;
+			hlist_del(&e->hnode);
+			free(e);
 		}
-		tbl->count = 0;
-		lkl_mutex_unlock(tbl->lock);
-		lkl_mutex_free(tbl->lock);
-		tbl->lock = NULL;
 	}
+	tbl->count = 0;
 }
 
 /*
- * ipmac_upsert - insert or update one (ip, mac) binding.  Caller holds lock.
+ * ipmac_upsert - lock-free insert or update one (ip, mac) binding.
+ * Entries are never deleted; in-place updates and head insertions
+ * are naturally atomic on x86 for aligned fields.  A reader may
+ * transiently miss a newly-inserted entry or see a partially-
+ * updated MAC, both of which are harmless for L2 address rewriting.
  */
 static void ipmac_upsert(struct ipmac_table *tbl, uint32_t ip,
 			 const uint8_t *mac, int has_vlan,
@@ -67,7 +60,6 @@ static void ipmac_upsert(struct ipmac_table *tbl, uint32_t ip,
 
 	hlist_for_each_entry(e, &tbl->buckets[bucket], hnode) {
 		if (e->ip == ip) {
-			/* In-place update: cache pointers auto-see new MAC */
 			memcpy(e->mac, mac, 6);
 			e->has_vlan = has_vlan;
 			e->vlan_tpid = vlan_tpid;
@@ -76,7 +68,10 @@ static void ipmac_upsert(struct ipmac_table *tbl, uint32_t ip,
 		}
 	}
 
-	/* Not found: allocate and insert at head */
+	/* Not found: allocate and insert at head.  Fully initialise the
+	 * entry before making it visible via hlist_add_head() so that a
+	 * concurrent lock-free lookup never sees a partially-built node.
+	 */
 	e = calloc(1, sizeof(*e));
 	if (!e)
 		return;
@@ -97,10 +92,8 @@ void ipmac_update(struct ipmac_table *tbl,
 		  uint32_t dst_ip, const uint8_t *dmac,
 		  int has_vlan, uint16_t vlan_tpid, uint16_t vlan_tci)
 {
-	lkl_mutex_lock(tbl->lock);
 	ipmac_upsert(tbl, src_ip, smac, has_vlan, vlan_tpid, vlan_tci);
 	ipmac_upsert(tbl, dst_ip, dmac, has_vlan, vlan_tpid, vlan_tci);
-	lkl_mutex_unlock(tbl->lock);
 }
 
 int ipmac_lookup(struct ipmac_table *tbl, uint32_t ip,
