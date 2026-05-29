@@ -83,6 +83,14 @@ static void ipmac_upsert(struct ipmac_table *tbl, uint32_t ip,
 	e->vlan_tpid = vlan_tpid;
 	e->vlan_tci = vlan_tci;
 
+	/*
+	 * Full memory barrier: guarantee all initialisation stores above
+	 * are visible to every CPU before hlist_add_head publishes the
+	 * entry.  Without this, a concurrent reader on a weakly-ordered
+	 * CPU (ARM) may see ip==0 / mac==00:... which causes ipmac_lookup
+	 * to miss or return a garbage MAC.
+	 */
+	__sync_synchronize();
 	hlist_add_head(&e->hnode, &tbl->buckets[bucket]);
 	tbl->count++;
 }
@@ -135,6 +143,12 @@ int ipmac_lookup(struct ipmac_table *tbl, uint32_t ip,
 	return 0;
 
 found:
+	/*
+	 * Full memory barrier: prevent the CPU from observing stale or
+	 * speculatively-loaded field values on weakly-ordered CPUs.
+	 * Paired with the barrier in ipmac_upsert() before hlist_add_head.
+	 */
+	__sync_synchronize();
 	memcpy(mac, e->mac, 6);
 	*has_vlan = e->has_vlan;
 	*vlan_tpid = e->vlan_tpid;
