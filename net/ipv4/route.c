@@ -2215,6 +2215,27 @@ static int ip_route_input_slow(struct sk_buff *skb, __be32 daddr, __be32 saddr,
 	struct flowi4	fl4;
 	bool do_cache = true;
 
+#ifdef CONFIG_LKL_TCP_PROXY
+	/*
+	 * LKL TCP proxy hook sets pkt_type = PACKET_HOST for intercepted
+	 * TCP packets. Bypass fib_lookup entirely and force local delivery,
+	 * so we don't depend on a valid route for non-local destinations.
+	 * Must come BEFORE the in_dev check because LKL netdevs without
+	 * IP configuration do not have an in_device.
+	 */
+	if (skb->pkt_type == PACKET_HOST &&
+	    ip_hdr(skb)->protocol == IPPROTO_TCP) {
+		rth = rt_dst_alloc(dev, RTCF_LOCAL, RTN_LOCAL, false);
+		if (!rth)
+			goto e_nobufs;
+		rth->rt_is_input = 1;
+		rt_add_uncached_list(rth);
+		skb_dst_set(skb, &rth->dst);
+		err = 0;
+		goto out;
+	}
+#endif
+
 	/* IP on this device is disabled. */
 
 	if (!in_dev)
@@ -2258,25 +2279,6 @@ static int ip_route_input_slow(struct sk_buff *skb, __be32 daddr, __be32 saddr,
 		if (!IN_DEV_NET_ROUTE_LOCALNET(in_dev, net))
 			goto martian_source;
 	}
-
-#ifdef CONFIG_LKL_TCP_PROXY
-	/*
-	 * LKL TCP proxy hook sets pkt_type = PACKET_HOST for intercepted
-	 * TCP packets. Bypass fib_lookup entirely and force local delivery,
-	 * so we don't depend on a valid route for non-local destinations.
-	 */
-	if (skb->pkt_type == PACKET_HOST &&
-	    ip_hdr(skb)->protocol == IPPROTO_TCP) {
-		rth = rt_dst_alloc(dev, RTCF_LOCAL, RTN_LOCAL, false);
-		if (!rth)
-			goto e_nobufs;
-		rth->rt_is_input = 1;
-		rt_add_uncached_list(rth);
-		skb_dst_set(skb, &rth->dst);
-		err = 0;
-		goto out;
-	}
-#endif
 
 	/*
 	 *	Now we are ready to route packet.
