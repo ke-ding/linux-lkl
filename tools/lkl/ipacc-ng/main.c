@@ -353,7 +353,8 @@ int ipacc_init(struct ipacc_ctx *ctx)
 	 * NULL rc->lock on incoming packets.
 	 */
 	if (ctx->cfg.rate.enabled) {
-		if (rate_ctl_init(&ctx->rate_ctl, &ctx->cfg.rate) < 0) {
+		if (rate_ctl_init(&ctx->rate_ctl, &ctx->cfg.rate,
+				  ctx->wan_netio) < 0) {
 			ipacc_log(LOG_ERR, "rate_ctl_init failed");
 			goto err_lkl;
 		}
@@ -426,13 +427,14 @@ err_none:
 
 void ipacc_run(struct ipacc_ctx *ctx)
 {
+	/*
+	 * Main event loop: only proxy I/O.  WAN rate control runs in
+	 * its own lock-free drain thread (started by rate_ctl_init),
+	 * so the main loop is never blocked by downstream qdisc EAGAIN.
+	 */
 	while (ctx->sig.running) {
 		/* Handle proxy events (accept, relay, timeout) */
 		lkl_proxy_poll(ctx);
-
-		/* Drain rate control queue to WAN NIC */
-		if (ctx->cfg.rate.enabled)
-			rate_ctl_drain(&ctx->rate_ctl, ctx->wan_netio);
 
 		/* Check signal flags */
 		if (ctx->sig.terminate)

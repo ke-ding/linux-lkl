@@ -1,6 +1,8 @@
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <math.h>
+#include <stdatomic.h>
 #include <lkl.h>
 #include <lkl_host.h>
 #include "rate_ctl.h"
@@ -8,29 +10,143 @@
 #include "main.h"
 #include "log.h"
 
-/* Token bucket update - caller holds rc->lock */
-static void rate_ctl_token_update_locked(struct rate_ctl *rc, uint64_t now)
-{
-	uint64_t elapsed_ms = now - rc->tb.last_update;
+/* ------------------------------------------------------------------ */
+/* Lock-free token bucket                                              */
+/* ------------------------------------------------------------------ */
 
-	if (elapsed_ms == 0)
+/* Refill tokens using CAS on last_update to serialise callers.
+ * Atomic CAS loop for the refill + cap so concurrent consumers
+ * never lose debited tokens to an uncapped store.
+ */
+static void tb_refill(struct token_bucket *tb)
+{
+	uint64_t now = ipacc_time_ms();
+	uint64_t prev;
+	uint64_t elapsed, new_tokens;
+	uint64_t burst, old, desired;
+
+	prev = atomic_load_explicit(&tb->last_update, memory_order_relaxed);
+	if (now <= prev)
+		return;
+	if (!atomic_compare_exchange_strong(&tb->last_update, &prev, now))
 		return;
 
-	uint64_t new_tokens = rc->tb.rate * elapsed_ms / 1000ULL;
+	elapsed = now - prev;
+	burst = atomic_load_explicit(&tb->burst, memory_order_relaxed);
+	new_tokens = (uint64_t)atomic_load_explicit(&tb->rate,
+				memory_order_relaxed) * elapsed / 1000ULL;
+	if (new_tokens == 0)
+		return;
 
-	if (new_tokens > 0) {
-		rc->tb.tokens += new_tokens;
-		if (rc->tb.tokens > rc->tb.burst)
-			rc->tb.tokens = rc->tb.burst;
-		rc->tb.last_update = now;
-	}
+	old = atomic_load_explicit(&tb->tokens, memory_order_relaxed);
+	do {
+		desired = old + new_tokens;
+		if (desired > burst)
+			desired = burst;
+		if (desired == old)
+			return;
+	} while (!atomic_compare_exchange_weak(&tb->tokens, &old, desired));
 }
 
-/*
- * ipacc_nrand48 - POSIX-compatible linear congruential PRNG
- * Returns a pseudo-random 16-bit value. Avoids the global rand() lock.
- * Updates xsubi[3] in place as the 48-bit state.
+/* Consume len tokens.  CAS loop; returns 1 on success. */
+static int tb_consume(struct token_bucket *tb, uint64_t len)
+{
+	uint64_t cur = atomic_load_explicit(&tb->tokens,
+					    memory_order_acquire);
+
+	while (cur >= len) {
+		if (atomic_compare_exchange_weak(&tb->tokens, &cur, cur - len))
+			return 1;
+	}
+	return 0;
+}
+
+static void tb_refund(struct token_bucket *tb, uint64_t len)
+{
+	atomic_fetch_add(&tb->tokens, len);
+}
+
+/* ------------------------------------------------------------------ */
+/* Lock-free SPSC ring buffer                                          */
+/* ------------------------------------------------------------------ */
+
+/* Producer: insert at tail.  Returns 1 on success, 0 if full. */
+static int spsc_enqueue(struct rate_ctl *rc, void *data,
+			int len, int class, uint64_t now)
+{
+	int tail = atomic_load_explicit(&rc->q_tail, memory_order_relaxed);
+	int next = (tail + 1) % rc->q_capacity;
+	int head = atomic_load_explicit(&rc->q_head, memory_order_acquire);
+
+	if (next == head)
+		return 0;	/* full */
+
+	rc->queue[tail].data  = data;
+	rc->queue[tail].len   = len;
+	rc->queue[tail].class = class;
+	rc->queue[tail].timestamp = now;
+
+	atomic_fetch_add(&rc->q_bytes, len);
+	atomic_store_explicit(&rc->q_tail, next, memory_order_release);
+	return 1;
+}
+
+/* Consumer: peek at head WITHOUT freeing or advancing. */
+static int spsc_peek(struct rate_ctl *rc, void **data, int *len,
+		     int *class)
+{
+	int head = atomic_load_explicit(&rc->q_head, memory_order_relaxed);
+	int tail = atomic_load_explicit(&rc->q_tail, memory_order_acquire);
+
+	if (head == tail)
+		return 0;	/* empty */
+
+	*data  = rc->queue[head].data;
+	*len   = rc->queue[head].len;
+	*class = rc->queue[head].class;
+	return 1;
+}
+
+/* Consumer: free head entry and advance head.
+ * Only call AFTER confirming TX success — otherwise the entry
+ * stays in queue for retry (no UAF).
  */
+static void spsc_consume(struct rate_ctl *rc, int len)
+{
+	int head = atomic_load_explicit(&rc->q_head, memory_order_relaxed);
+	int next = (head + 1) % rc->q_capacity;
+
+	free(rc->queue[head].data);
+	memset(&rc->queue[head], 0, sizeof(struct rate_ctl_entry));
+	atomic_fetch_sub(&rc->q_bytes, len);
+	atomic_store_explicit(&rc->q_head, next, memory_order_release);
+}
+
+static int spsc_empty(struct rate_ctl *rc)
+{
+	return atomic_load_explicit(&rc->q_head, memory_order_acquire) ==
+	       atomic_load_explicit(&rc->q_tail, memory_order_acquire);
+}
+
+static void spsc_drain_all(struct rate_ctl *rc)
+{
+	while (!spsc_empty(rc)) {
+		int head = atomic_load_explicit(&rc->q_head,
+						memory_order_relaxed);
+		free(rc->queue[head].data);
+		memset(&rc->queue[head], 0, sizeof(struct rate_ctl_entry));
+		atomic_store_explicit(&rc->q_head,
+				      (head + 1) % rc->q_capacity,
+				      memory_order_release);
+	}
+	/* Single-threaded after thread join; no atomic needed */
+	atomic_store_explicit(&rc->q_bytes, 0, memory_order_relaxed);
+}
+
+/* ------------------------------------------------------------------ */
+/* PRNG, RED (single-writer: enqueue only)                             */
+/* ------------------------------------------------------------------ */
+
 static unsigned short ipacc_nrand48(unsigned short xsubi[3])
 {
 	uint64_t a = 0x5DEECE66DULL;
@@ -45,25 +161,16 @@ static unsigned short ipacc_nrand48(unsigned short xsubi[3])
 	return (unsigned short)(x >> 17);
 }
 
-/*
- * RED exponential weighted moving average idle decay.
- * When the queue is empty for an extended period, the average queue length
- * should decay toward zero.
- * avg = avg * (1 - w_q)^m, where m approximates the number of missed updates.
- * Caller holds rc->lock.
- */
-static void rate_ctl_red_idle_decay_locked(struct rate_ctl *rc, uint64_t now)
+static void red_idle_decay(struct rate_ctl *rc, uint64_t now)
 {
 	uint64_t idle_ms;
 
 	if (now <= rc->red.last_q_update)
 		return;
-
 	idle_ms = now - rc->red.last_q_update;
 	if (idle_ms == 0)
 		return;
 
-	/* Apply exponential decay: avg *= (1 - w_q)^idle_ms */
 	if (rc->red.avg_qlen > 0.0 && rc->red.w_q > 0.0) {
 		double decay = pow(1.0 - rc->red.w_q, (double)idle_ms);
 
@@ -74,146 +181,149 @@ static void rate_ctl_red_idle_decay_locked(struct rate_ctl *rc, uint64_t now)
 	rc->red.last_q_update = now;
 }
 
-/*
- * Remove an entry at an arbitrary index from the ring buffer.
- * Entries between q_head and idx are rotated to the tail, then the
- * target entry at idx (which becomes q_head) is dropped.
- * Caller holds rc->lock.
- */
-static void rate_ctl_dequeue_at_locked(struct rate_ctl *rc, int idx)
+static int red_should_drop(struct rate_ctl *rc, uint64_t q_bytes,
+			   uint64_t now)
 {
-	int moved = 0;
+	double avg, range, pb;
+	unsigned short rnd;
 
-	/* Rotate entries from q_head up to (but not including) idx to the tail */
-	while (rc->q_head != idx) {
-		/* Copy head entry to tail position */
-		rc->queue[rc->q_tail] = rc->queue[rc->q_head];
-		rc->q_tail = (rc->q_tail + 1) % rc->q_capacity;
-		rc->q_count++; /* tail expands */
+	red_idle_decay(rc, now);
 
-		/* Clear old head position */
-		memset(&rc->queue[rc->q_head], 0, sizeof(struct rate_ctl_entry));
-		rc->q_head = (rc->q_head + 1) % rc->q_capacity;
-		moved++;
+	rc->red.avg_qlen = (1.0 - rc->red.w_q) * rc->red.avg_qlen +
+			   rc->red.w_q * (double)q_bytes;
+	rc->red.last_q_update = now;
+
+	avg = rc->red.avg_qlen;
+	if (avg >= (double)rc->red.max_th)
+		return 1;
+
+	if (avg > (double)rc->red.min_th && rc->red.max_th > rc->red.min_th) {
+		range = (double)(rc->red.max_th - rc->red.min_th);
+		pb = rc->red.max_p * (avg - (double)rc->red.min_th) / range;
+		rnd = ipacc_nrand48(rc->red.rand_seed);
+		if ((double)rnd / 65536.0 < pb)
+			return 1;
 	}
-
-	/* Drop the entry at idx (which is now at q_head) */
-	rc->q_bytes -= rc->queue[rc->q_head].len;
-	memset(&rc->queue[rc->q_head], 0, sizeof(struct rate_ctl_entry));
-	rc->q_head = (rc->q_head + 1) % rc->q_capacity;
-	rc->q_count -= (moved + 1);
+	return 0;
 }
 
 /*
- * Pick the next entry to drain, respecting TCP priority scheduling.
- * Returns the ring buffer index, or -1 if queue is empty.
- * Sets *entry_class to the class of the selected entry.
- * Caller holds rc->lock.
+ * Update TX statistics.  Called from both the enqueue fast-path
+ * (poll thread) and the drain thread.  Key counters use atomic ops.
  */
-static int rate_ctl_pick_next_locked(struct rate_ctl *rc, int *entry_class)
+static void stats_tx(struct rate_ctl *rc, int len, int class)
 {
-	int total_bytes = 0;
-	int non_tcp_bytes = 0;
-	int i;
-
-	if (rc->q_count == 0)
-		return -1;
-
-	/* Compute byte-weighted non-TCP ratio across the whole queue */
-	for (i = 0; i < rc->q_count; i++) {
-		int idx = (rc->q_head + i) % rc->q_capacity;
-
-		total_bytes += rc->queue[idx].len;
-		if (rc->queue[idx].class != RATE_CTL_CLASS_TCP)
-			non_tcp_bytes += rc->queue[idx].len;
+	atomic_fetch_add(&rc->stats.bytes_sent_total, (uint64_t)len);
+	atomic_fetch_add(&rc->stats.pkts_sent_total, 1ULL);
+	atomic_fetch_add(&rc->bytes_sent[class], (uint64_t)len);
+	if (class == RATE_CTL_CLASS_TCP) {
+		atomic_fetch_add(&rc->stats.bytes_sent_tcp, (uint64_t)len);
+		atomic_fetch_add(&rc->stats.pkts_sent_tcp, 1ULL);
 	}
+}
 
-	double non_tcp_ratio = (total_bytes > 0) ?
-		(double)non_tcp_bytes / (double)total_bytes : 0.0;
+/* Rollback fast-path TX stats after EAGAIN. */
+static void stats_tx_rollback(struct rate_ctl *rc, int len, int class)
+{
+	atomic_fetch_sub(&rc->stats.bytes_sent_total, (uint64_t)len);
+	atomic_fetch_sub(&rc->stats.pkts_sent_total, 1ULL);
+	atomic_fetch_sub(&rc->bytes_sent[class], (uint64_t)len);
+	if (class == RATE_CTL_CLASS_TCP) {
+		atomic_fetch_sub(&rc->stats.bytes_sent_tcp, (uint64_t)len);
+		atomic_fetch_sub(&rc->stats.pkts_sent_tcp, 1ULL);
+	}
+}
+
+/* ------------------------------------------------------------------ */
+/* Drain loop (runs in dedicated host thread)                          */
+/* ------------------------------------------------------------------ */
+
+static void rate_ctl_drain(struct rate_ctl *rc)
+{
+	void *data;
+	int len, class;
+
+	tb_refill(&rc->tb);
 
 	/*
-	 * If non-TCP ratio is below the configured minimum, prefer non-TCP
-	 * to prevent starvation. Otherwise, prefer TCP.
+	 * Peek without consuming — only advance head after TX succeeds.
+	 * This eliminates the use-after-free and put-back complexity.
 	 */
-	int preferred_class;
-	int fallback_class;
+	while (spsc_peek(rc, &data, &len, &class)) {
+		if (!tb_consume(&rc->tb, (uint64_t)len))
+			return;		/* no tokens, retry later */
 
-	if (rc->tcp_priority && non_tcp_ratio < rc->min_non_tcp_ratio) {
-		preferred_class = RATE_CTL_CLASS_NON_TCP;
-		fallback_class = RATE_CTL_CLASS_TCP;
-	} else {
-		preferred_class = RATE_CTL_CLASS_TCP;
-		fallback_class = RATE_CTL_CLASS_NON_TCP;
-	}
-
-	/* Scan for preferred class first */
-	for (i = 0; i < rc->q_count; i++) {
-		int idx = (rc->q_head + i) % rc->q_capacity;
-
-		if (rc->queue[idx].class == preferred_class) {
-			*entry_class = preferred_class;
-			return idx;
+		if (ipacc_netio_tx(rc->wan_nio, data, len) <= 0) {
+			tb_refund(&rc->tb, (uint64_t)len);
+			return;		/* EAGAIN, retry later */
 		}
+
+		/* TX successful — now it's safe to free and advance */
+		spsc_consume(rc, len);
+		stats_tx(rc, len, class);
 	}
-
-	/* Scan for fallback class */
-	for (i = 0; i < rc->q_count; i++) {
-		int idx = (rc->q_head + i) % rc->q_capacity;
-
-		if (rc->queue[idx].class == fallback_class) {
-			*entry_class = fallback_class;
-			return idx;
-		}
-	}
-
-	/* Should not reach here if queue is non-empty, but handle gracefully */
-	*entry_class = rc->queue[rc->q_head].class;
-	return rc->q_head;
 }
 
-/* Update statistics after successful transmit */
-static void rate_ctl_stats_tx(struct rate_ctl *rc, int len, int class)
+static void drain_thread(void *arg)
 {
-	rc->stats.bytes_sent_total += len;
-	rc->stats.pkts_sent_total++;
-	rc->bytes_sent[class] += len;
-	if (class == RATE_CTL_CLASS_TCP) {
-		rc->stats.bytes_sent_tcp += len;
-		rc->stats.pkts_sent_tcp++;
+	struct rate_ctl *rc = arg;
+	int running = 1;
+
+	while (running) {
+		rate_ctl_drain(rc);
+
+		if (spsc_empty(rc))
+			usleep(10000);	/* idle: 10ms */
+		else
+			usleep(2000);	/* EAGAIN / no-token retry: 2ms */
+
+		running = atomic_load_explicit(&rc->drain_running,
+					       memory_order_acquire);
 	}
+
+	/* Final drain */
+	rate_ctl_drain(rc);
 }
 
-/* Rollback statistics when fast-path TX fails */
-static void rate_ctl_stats_tx_rollback(struct rate_ctl *rc, int len, int class)
-{
-	rc->stats.bytes_sent_total -= len;
-	rc->stats.pkts_sent_total--;
-	rc->bytes_sent[class] -= len;
-	if (class == RATE_CTL_CLASS_TCP) {
-		rc->stats.bytes_sent_tcp -= len;
-		rc->stats.pkts_sent_tcp--;
-	}
-}
+/* ------------------------------------------------------------------ */
+/* Public API                                                          */
+/* ------------------------------------------------------------------ */
 
-int rate_ctl_init(struct rate_ctl *rc, const struct rate_ctl_cfg *cfg)
+int rate_ctl_init(struct rate_ctl *rc, const struct rate_ctl_cfg *cfg,
+		  struct ipacc_netio *wan_nio)
 {
 	uint64_t bdp;
 	uint64_t now_ns;
 
+	/*
+	 * The token bucket uses _Atomic uint64_t, which may require
+	 * libatomic emulation on 32-bit platforms lacking 64-bit atomics
+	 * (e.g. ARMv6, i486).  Fail early with a clear diagnostic.
+	 */
+	if (!atomic_is_lock_free(&rc->tb.tokens)) {
+		ipacc_log(LOG_ERR,
+			  "rate_ctl: _Atomic uint64_t not lock-free "
+			  "on this platform");
+		return -1;
+	}
+
 	memset(rc, 0, sizeof(*rc));
 
-	/* Token bucket */
-	rc->tb.rate = cfg->wan_bandwidth_bps / 8;	/* bytes/sec */
-	rc->tb.burst = rc->tb.rate * cfg->burst_factor;
-	rc->tb.tokens = rc->tb.burst;
-	rc->tb.last_update = ipacc_time_ms();
+	{
+		uint64_t rate = cfg->wan_bandwidth_bps / 8;
+		uint64_t burst = rate * cfg->burst_factor;
 
-	/* RED: bandwidth percentage -> byte threshold conversion */
+		atomic_store(&rc->tb.rate, rate);
+		atomic_store(&rc->tb.burst, burst);
+		atomic_store(&rc->tb.tokens, burst);
+		atomic_store(&rc->tb.last_update, ipacc_time_ms());
+	}
+
 	bdp = BDP_BYTES(cfg->wan_bandwidth_bps, cfg->wan_rtt_ms);
 	rc->red.min_th = (uint64_t)((double)bdp * cfg->red_min_th_pct / 100.0);
 	rc->red.max_th = (uint64_t)((double)bdp * cfg->red_max_th_pct / 100.0);
-	rc->red.max_p = cfg->red_max_p;
-	rc->red.w_q = cfg->red_w_q;
+	rc->red.max_p  = cfg->red_max_p;
+	rc->red.w_q    = cfg->red_w_q;
 	rc->red.avg_qlen = 0.0;
 	rc->red.last_q_update = ipacc_time_ms();
 	now_ns = lkl_host_ops.time();
@@ -221,222 +331,36 @@ int rate_ctl_init(struct rate_ctl *rc, const struct rate_ctl_cfg *cfg)
 	rc->red.rand_seed[1] = (unsigned short)((now_ns >> 16) & 0xFFFF);
 	rc->red.rand_seed[2] = (unsigned short)((now_ns >> 32) & 0xFFFF);
 
-	/* Scheduling */
 	rc->tcp_priority = cfg->tcp_priority;
 	rc->min_non_tcp_ratio = cfg->min_non_tcp_ratio;
 
-	/* Queue: initial capacity 2048 entries */
 	rc->q_capacity = 2048;
-	rc->q_bytes_max = (uint64_t)((double)bdp * cfg->red_max_th_pct / 100.0);
-	if (rc->q_bytes_max < 128 * 1024ULL)
-		rc->q_bytes_max = 128 * 1024ULL;
+	{
+		uint64_t qmax = (uint64_t)((double)bdp *
+				cfg->red_max_th_pct / 100.0);
+
+		if (qmax < 128 * 1024ULL)
+			qmax = 128 * 1024ULL;
+		atomic_store(&rc->q_bytes_max, qmax);
+	}
 	rc->queue = calloc(rc->q_capacity, sizeof(struct rate_ctl_entry));
 	if (!rc->queue)
 		return -1;
+	atomic_store(&rc->q_head, 0);
+	atomic_store(&rc->q_tail, 0);
+	atomic_store(&rc->q_bytes, 0);
 
-	rc->lock = lkl_host_ops.mutex_alloc(1);
-	if (!rc->lock) {
+	rc->wan_nio = wan_nio;
+
+	atomic_store(&rc->drain_running, 1);
+	rc->drain_tid = lkl_host_ops.thread_create(drain_thread, rc);
+	if (!rc->drain_tid) {
 		free(rc->queue);
 		rc->queue = NULL;
 		return -1;
 	}
 
 	return 0;
-}
-
-int rate_ctl_enqueue(struct rate_ctl *rc, void *pkt, int len, int class,
-		     struct ipacc_netio *wan_nio)
-{
-	uint64_t now;
-	int ret;
-
-	lkl_mutex_lock(rc->lock);
-
-	now = ipacc_time_ms();
-	rate_ctl_token_update_locked(rc, now);
-
-	/*
-	 * Fast path: sufficient tokens and empty queue -> transmit directly
-	 * without queueing, avoiding allocation and copy overhead.
-	 */
-	if (rc->tb.tokens >= (uint64_t)len && rc->q_count == 0) {
-		rc->tb.tokens -= len;
-		rate_ctl_stats_tx(rc, len, class);
-		lkl_mutex_unlock(rc->lock);
-
-		ret = ipacc_netio_tx(wan_nio, pkt, len);
-		if (ret > 0)
-			return 0;
-
-		/*
-		 * Fast path TX failed (EAGAIN or error). Roll back
-		 * stats and tokens, then fall through to slow path
-		 * so the packet is queued instead of dropped.
-		 * Dropping here would cause TCP cwnd collapse since
-		 * the loss is unrelated to congestion.
-		 */
-		lkl_mutex_lock(rc->lock);
-		rc->tb.tokens += len;
-		rate_ctl_stats_tx_rollback(rc, len, class);
-		/* lock held, fall through to slow path */
-	}
-
-	/* Slow path: queue the packet with RED active queue management */
-
-	/* Apply RED idle decay before updating avg_qlen */
-	rate_ctl_red_idle_decay_locked(rc, now);
-
-	/* Check if queue is full (byte limit or capacity limit) */
-	if (rc->q_bytes + len > rc->q_bytes_max ||
-	    rc->q_count >= rc->q_capacity) {
-		rc->stats.bytes_dropped += len;
-		rc->stats.pkts_dropped++;
-		rc->red.drop_count++;
-		lkl_mutex_unlock(rc->lock);
-		return -1;
-	}
-
-	/*
-	 * RED EWMA update: avg = (1 - w_q) * avg + w_q * inst_qlen
-	 * Use instantaneous queue length in bytes for min_th/max_th comparison.
-	 */
-	rc->red.avg_qlen = (1.0 - rc->red.w_q) * rc->red.avg_qlen +
-			   rc->red.w_q * (double)rc->q_bytes;
-	rc->red.last_q_update = now;
-
-	/* RED drop decision */
-	if (rc->red.avg_qlen >= (double)rc->red.max_th) {
-		/* Hard drop: average queue exceeds max threshold */
-		rc->stats.bytes_dropped += len;
-		rc->stats.pkts_dropped++;
-		rc->red.drop_count++;
-		rc->red.total_enqueued++;
-		lkl_mutex_unlock(rc->lock);
-		return -1;
-	}
-
-	if (rc->red.avg_qlen > (double)rc->red.min_th) {
-		/*
-		 * Probabilistic drop: linear probability from 0 at min_th
-		 * to max_p at max_th.
-		 */
-		double range = (double)(rc->red.max_th - rc->red.min_th);
-
-		if (range > 0.0) {
-			double pb = rc->red.max_p *
-				(rc->red.avg_qlen - (double)rc->red.min_th) /
-				range;
-			unsigned short rnd = ipacc_nrand48(rc->red.rand_seed);
-
-			if ((double)rnd / 65536.0 < pb) {
-				rc->stats.bytes_dropped += len;
-				rc->stats.pkts_dropped++;
-				rc->red.drop_count++;
-				rc->red.total_enqueued++;
-				lkl_mutex_unlock(rc->lock);
-				return -1;
-			}
-		}
-	}
-
-	/* Accept the packet: allocate copy and enqueue */
-	{
-		void *data = malloc(len);
-
-		if (!data) {
-			rc->stats.bytes_dropped += len;
-			rc->stats.pkts_dropped++;
-			rc->red.drop_count++;
-			rc->red.total_enqueued++;
-			lkl_mutex_unlock(rc->lock);
-			return -1;
-		}
-
-		memcpy(data, pkt, len);
-
-		rc->queue[rc->q_tail].data = data;
-		rc->queue[rc->q_tail].len = len;
-		rc->queue[rc->q_tail].class = class;
-		rc->queue[rc->q_tail].timestamp = now;
-
-		rc->q_tail = (rc->q_tail + 1) % rc->q_capacity;
-		rc->q_count++;
-		rc->q_bytes += len;
-		rc->red.total_enqueued++;
-
-		/* Track peak queue depth */
-		if (rc->q_bytes > rc->stats.bytes_queued_max)
-			rc->stats.bytes_queued_max = rc->q_bytes;
-	}
-
-	lkl_mutex_unlock(rc->lock);
-	return 0;
-}
-
-int rate_ctl_drain(struct rate_ctl *rc, struct ipacc_netio *wan_nio)
-{
-	int sent = 0;
-	uint64_t now;
-
-	lkl_mutex_lock(rc->lock);
-
-	now = ipacc_time_ms();
-	rate_ctl_token_update_locked(rc, now);
-
-	while (rc->q_count > 0 && rc->tb.tokens > 0) {
-		struct rate_ctl_entry *entry;
-		int idx;
-		int entry_class;
-		int ret;
-
-		/* Select next entry based on scheduling policy */
-		if (rc->tcp_priority)
-			idx = rate_ctl_pick_next_locked(rc, &entry_class);
-		else {
-			idx = rc->q_head;
-			entry_class = rc->queue[rc->q_head].class;
-		}
-
-		if (idx < 0)
-			break;
-
-		entry = &rc->queue[idx];
-
-		/* Not enough tokens for this entry - stop draining */
-		if (rc->tb.tokens < (uint64_t)entry->len)
-			break;
-
-		/* Snapshot entry fields before releasing lock for TX.
-		 * While the lock is released, a concurrent enqueue could
-		 * wrap the ring buffer tail around and overwrite this slot.
-		 */
-		{
-			void *tx_data = entry->data;
-			int tx_len = entry->len;
-
-			lkl_mutex_unlock(rc->lock);
-			ret = ipacc_netio_tx(wan_nio, tx_data, tx_len);
-			lkl_mutex_lock(rc->lock);
-
-			if (ret <= 0) {
-				/* TX failed (ret<0) or blocked (ret==0 EAGAIN).
-				 * Stop draining, entry stays in queue for retry.
-				 */
-				break;
-			}
-
-			rc->tb.tokens -= tx_len;
-			rate_ctl_stats_tx(rc, tx_len, entry_class);
-		}
-
-		/* Free entry data and remove from ring buffer */
-		free(entry->data);
-		rate_ctl_dequeue_at_locked(rc, idx);
-		sent++;
-	}
-
-	lkl_mutex_unlock(rc->lock);
-	return sent;
 }
 
 void rate_ctl_destroy(struct rate_ctl *rc)
@@ -444,55 +368,117 @@ void rate_ctl_destroy(struct rate_ctl *rc)
 	if (!rc)
 		return;
 
-	/* Free all queued entries */
-	if (rc->queue) {
-		int i;
-
-		for (i = 0; i < rc->q_capacity; i++) {
-			if (rc->queue[i].data) {
-				free(rc->queue[i].data);
-				rc->queue[i].data = NULL;
-			}
-		}
-		free(rc->queue);
-		rc->queue = NULL;
+	atomic_store(&rc->drain_running, 0);
+	if (rc->drain_tid) {
+		lkl_host_ops.thread_join(rc->drain_tid);
+		rc->drain_tid = 0;
 	}
 
-	if (rc->lock) {
-		lkl_host_ops.mutex_free(rc->lock);
-		rc->lock = NULL;
-	}
-
+	/* Drain thread has joined — queue access is now single-threaded */
+	spsc_drain_all(rc);
+	free(rc->queue);
+	rc->queue = NULL;
 	memset(rc, 0, sizeof(*rc));
+}
+
+int rate_ctl_enqueue(struct rate_ctl *rc, void *pkt, int len, int class,
+		     struct ipacc_netio *wan_nio)
+{
+	uint64_t q_bytes;
+	uint64_t q_bytes_max;
+	uint64_t now = ipacc_time_ms();
+	int ret;
+
+	(void)wan_nio;	/* drain thread uses rc->wan_nio */
+
+	tb_refill(&rc->tb);
+
+	/* Fast path: tokens available + queue empty → direct TX */
+	q_bytes = atomic_load_explicit(&rc->q_bytes, memory_order_relaxed);
+	if (q_bytes == 0 && tb_consume(&rc->tb, (uint64_t)len)) {
+		stats_tx(rc, len, class);
+		ret = ipacc_netio_tx(rc->wan_nio, pkt, len);
+		if (ret > 0)
+			return 0;	/* fast path success */
+
+		/* TX failed (EAGAIN).  Roll back stats + tokens, then
+		 * fall through to enqueue so the packet is not lost.
+		 */
+		stats_tx_rollback(rc, len, class);
+		tb_refund(&rc->tb, len);
+	}
+
+	/* Slow path: enqueue into ring buffer */
+	q_bytes = atomic_load_explicit(&rc->q_bytes, memory_order_relaxed);
+	q_bytes_max = atomic_load_explicit(&rc->q_bytes_max,
+					   memory_order_relaxed);
+
+	if (q_bytes + (uint64_t)len > q_bytes_max) {
+		atomic_fetch_add(&rc->stats.bytes_dropped, (uint64_t)len);
+		atomic_fetch_add(&rc->stats.pkts_dropped, 1ULL);
+		rc->red.drop_count++;
+		return -1;
+	}
+
+	if (red_should_drop(rc, q_bytes, now)) {
+		atomic_fetch_add(&rc->stats.bytes_dropped, (uint64_t)len);
+		atomic_fetch_add(&rc->stats.pkts_dropped, 1ULL);
+		rc->red.drop_count++;
+		rc->red.total_enqueued++;
+		return -1;
+	}
+
+	{
+		void *copy = malloc(len);
+
+		if (!copy) {
+			atomic_fetch_add(&rc->stats.bytes_dropped, (uint64_t)len);
+			atomic_fetch_add(&rc->stats.pkts_dropped, 1ULL);
+			rc->red.drop_count++;
+			rc->red.total_enqueued++;
+			return -1;
+		}
+		memcpy(copy, pkt, len);
+
+		if (!spsc_enqueue(rc, copy, len, class, now)) {
+			free(copy);
+			atomic_fetch_add(&rc->stats.bytes_dropped, (uint64_t)len);
+			atomic_fetch_add(&rc->stats.pkts_dropped, 1ULL);
+			rc->red.drop_count++;
+			return -1;
+		}
+
+		rc->red.total_enqueued++;
+		q_bytes = atomic_load_explicit(&rc->q_bytes,
+					       memory_order_relaxed);
+		if (q_bytes > rc->stats.bytes_queued_max)
+			rc->stats.bytes_queued_max = q_bytes;
+	}
+
+	return 0;
 }
 
 void rate_ctl_update(struct rate_ctl *rc, const struct rate_ctl_cfg *cfg)
 {
 	uint64_t bdp;
+	uint64_t rate, burst, qmax;
 
-	lkl_mutex_lock(rc->lock);
+	rate = cfg->wan_bandwidth_bps / 8;
+	burst = rate * cfg->burst_factor;
+	atomic_store(&rc->tb.rate, rate);
+	atomic_store(&rc->tb.burst, burst);
 
-	/* Update token bucket parameters */
-	rc->tb.rate = cfg->wan_bandwidth_bps / 8;
-	rc->tb.burst = rc->tb.rate * cfg->burst_factor;
-	if (rc->tb.tokens > rc->tb.burst)
-		rc->tb.tokens = rc->tb.burst;
-
-	/* Recalculate RED thresholds from new config */
 	bdp = BDP_BYTES(cfg->wan_bandwidth_bps, cfg->wan_rtt_ms);
 	rc->red.min_th = (uint64_t)((double)bdp * cfg->red_min_th_pct / 100.0);
 	rc->red.max_th = (uint64_t)((double)bdp * cfg->red_max_th_pct / 100.0);
 	rc->red.max_p = cfg->red_max_p;
-	rc->red.w_q = cfg->red_w_q;
+	rc->red.w_q   = cfg->red_w_q;
 
-	/* Update queue byte limit */
-	rc->q_bytes_max = (uint64_t)((double)bdp * cfg->red_max_th_pct / 100.0);
-	if (rc->q_bytes_max < 128 * 1024ULL)
-		rc->q_bytes_max = 128 * 1024ULL;
+	qmax = (uint64_t)((double)bdp * cfg->red_max_th_pct / 100.0);
+	if (qmax < 128 * 1024ULL)
+		qmax = 128 * 1024ULL;
+	atomic_store(&rc->q_bytes_max, qmax);
 
-	/* Update scheduling parameters */
 	rc->tcp_priority = cfg->tcp_priority;
 	rc->min_non_tcp_ratio = cfg->min_non_tcp_ratio;
-
-	lkl_mutex_unlock(rc->lock);
 }
