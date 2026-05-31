@@ -78,6 +78,10 @@ struct rate_ctl {
 	double			min_non_tcp_ratio;
 	_Atomic uint64_t	bytes_sent[2];
 
+	/* Pacing: max bytes per batch before nanosleep.
+	 * 0 = disabled (legacy burst-then-EAGAIN mode). */
+	_Atomic uint64_t	pacing_burst;
+
 	/* Drain thread */
 	lkl_thread_t		drain_tid;
 	_Atomic int		drain_running;
@@ -97,6 +101,7 @@ struct rate_ctl_cfg {
 	int       tcp_priority;
 	double    min_non_tcp_ratio;
 	int       burst_factor;
+	int       pacing_burst;		/* 0=disabled, bytes per TX batch */
 };
 
 #define BDP_BYTES(bw_bps, rtt_ms) \

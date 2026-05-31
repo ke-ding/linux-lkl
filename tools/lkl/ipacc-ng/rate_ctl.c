@@ -1,6 +1,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <time.h>
 #include <math.h>
 #include <stdatomic.h>
 #include <lkl.h>
@@ -238,29 +239,67 @@ static void stats_tx_rollback(struct rate_ctl *rc, int len, int class)
 /* Drain loop (runs in dedicated host thread)                          */
 /* ------------------------------------------------------------------ */
 
+/*
+ * Send up to pacing_burst bytes in one batch, then nanosleep() for
+ * the serialisation time of the batch.  This prevents line-rate
+ * bursts from overflowing a downstream shaper with a small buffer
+ * (e.g. htb burst=50KB), eliminating EAGAIN as a bottleneck.
+ *
+ * When pacing_burst == 0, drains the entire queue in one burst
+ * (legacy mode — the caller is responsible for sleep/retry).
+ */
 static void rate_ctl_drain(struct rate_ctl *rc)
 {
+	uint64_t batch_bytes = 0;
+	uint64_t pacing;
 	void *data;
 	int len, class;
 
+	pacing = atomic_load_explicit(&rc->pacing_burst,
+				      memory_order_relaxed);
 	tb_refill(&rc->tb);
 
-	/*
-	 * Peek without consuming — only advance head after TX succeeds.
-	 * This eliminates the use-after-free and put-back complexity.
-	 */
 	while (spsc_peek(rc, &data, &len, &class)) {
+		/* Batch limit: stop if next packet would exceed the
+		 * pacing burst (but always send at least one packet).
+		 */
+		if (pacing > 0 && batch_bytes + (uint64_t)len > pacing &&
+		    batch_bytes > 0)
+			break;
+
 		if (!tb_consume(&rc->tb, (uint64_t)len))
-			return;		/* no tokens, retry later */
+			break;		/* no tokens */
 
 		if (ipacc_netio_tx(rc->wan_nio, data, len) <= 0) {
 			tb_refund(&rc->tb, (uint64_t)len);
-			return;		/* EAGAIN, retry later */
+			break;		/* EAGAIN */
 		}
 
-		/* TX successful — now it's safe to free and advance */
 		spsc_consume(rc, len);
 		stats_tx(rc, len, class);
+		batch_bytes += len;
+	}
+
+	/* Pace: sleep for the time it takes the wire to serialise
+	 * this batch at the WAN bandwidth.
+	 */
+	if (pacing > 0 && batch_bytes > 0) {
+		uint64_t bw = atomic_load_explicit(&rc->tb.rate,
+						   memory_order_relaxed);
+		uint64_t ns;
+
+		/* batch_bytes * 1e9 / bw, avoiding 64-bit overflow
+		 * up to ~18 GB batches at 1 byte/sec (impossible).
+		 */
+		ns = batch_bytes * 1000000000ULL / bw;
+		if (ns > 0) {
+			struct timespec ts = {
+				.tv_sec  = (time_t)(ns / 1000000000ULL),
+				.tv_nsec = (long)(ns % 1000000000ULL)
+			};
+
+			nanosleep(&ts, NULL);
+		}
 	}
 }
 
@@ -270,12 +309,29 @@ static void drain_thread(void *arg)
 	int running = 1;
 
 	while (running) {
+		/*
+		 * rate_ctl_drain handles both TX and pacing internally.
+		 * When pacing is enabled, the nanosleep inside
+		 * rate_ctl_drain already controls the output rate to
+		 * match the configured WAN bandwidth — no extra sleep
+		 * is needed.  Without pacing, the outer sleep provides
+		 * backoff on EAGAIN / no-token.
+		 */
 		rate_ctl_drain(rc);
 
-		if (spsc_empty(rc))
-			usleep(10000);	/* idle: 10ms */
-		else
-			usleep(2000);	/* EAGAIN / no-token retry: 2ms */
+		if (spsc_empty(rc)) {
+			/*
+			 * When pacing is active, the nanosleep inside
+			 * rate_ctl_drain already controls the output rate.
+			 * Sleeping here would add per-batch overhead and
+			 * drop throughput below the configured bandwidth.
+			 */
+			if (atomic_load(&rc->pacing_burst) == 0)
+				usleep(10000);
+			/* else: pacing active, retry immediately */
+		} else if (atomic_load(&rc->pacing_burst) == 0) {
+			usleep(2000);	/* EAGAIN / no-token retry */
+		}
 
 		running = atomic_load_explicit(&rc->drain_running,
 					       memory_order_acquire);
@@ -322,6 +378,12 @@ int rate_ctl_init(struct rate_ctl *rc, const struct rate_ctl_cfg *cfg,
 	bdp = BDP_BYTES(cfg->wan_bandwidth_bps, cfg->wan_rtt_ms);
 	rc->red.min_th = (uint64_t)((double)bdp * cfg->red_min_th_pct / 100.0);
 	rc->red.max_th = (uint64_t)((double)bdp * cfg->red_max_th_pct / 100.0);
+	/* Guarantee minimum RED thresholds so the queue can hold at
+	 * least a few packets even at RTT=0 or very low BDP.
+	 * Without this, max_th=0 causes RED to drop everything.
+	 */
+	if (rc->red.min_th < 50000ULL)  rc->red.min_th = 50000ULL;
+	if (rc->red.max_th < 100000ULL) rc->red.max_th = 100000ULL;
 	rc->red.max_p  = cfg->red_max_p;
 	rc->red.w_q    = cfg->red_w_q;
 	rc->red.avg_qlen = 0.0;
@@ -333,8 +395,21 @@ int rate_ctl_init(struct rate_ctl *rc, const struct rate_ctl_cfg *cfg,
 
 	rc->tcp_priority = cfg->tcp_priority;
 	rc->min_non_tcp_ratio = cfg->min_non_tcp_ratio;
+	atomic_store(&rc->pacing_burst, (uint64_t)cfg->pacing_burst);
 
-	rc->q_capacity = 2048;
+	/* Ring capacity: at least 2× BDP worth of packets so the
+	 * queue can absorb LKL line-rate bursts during pacing sleep.
+	 * 2× BDP / 1500 ≈ 13800 for 100Mbps/800ms; cap at 65536.
+	 */
+	{
+		uint64_t bdp_pkts = bdp / 1500ULL;
+
+		rc->q_capacity = (int)(bdp_pkts * 2);
+		if (rc->q_capacity < 2048)
+			rc->q_capacity = 2048;
+		if (rc->q_capacity > 65536)
+			rc->q_capacity = 65536;
+	}
 	{
 		uint64_t qmax = (uint64_t)((double)bdp *
 				cfg->red_max_th_pct / 100.0);
@@ -393,7 +468,16 @@ int rate_ctl_enqueue(struct rate_ctl *rc, void *pkt, int len, int class,
 
 	tb_refill(&rc->tb);
 
-	/* Fast path: tokens available + queue empty → direct TX */
+	/*
+	 * Fast path: tokens available + queue empty → direct TX.
+	 * When pacing is active, skip the fast path so ALL packets go
+	 * through the drain thread, which paces them to the WAN rate.
+	 * Without this, the fast path bursts at line rate and quickly
+	 * exhausts the downstream shaper (htb) burst, causing EAGAIN.
+	 */
+	if (atomic_load(&rc->pacing_burst) > 0)
+		goto slow_path;
+
 	q_bytes = atomic_load_explicit(&rc->q_bytes, memory_order_relaxed);
 	if (q_bytes == 0 && tb_consume(&rc->tb, (uint64_t)len)) {
 		stats_tx(rc, len, class);
@@ -408,6 +492,7 @@ int rate_ctl_enqueue(struct rate_ctl *rc, void *pkt, int len, int class,
 		tb_refund(&rc->tb, len);
 	}
 
+slow_path:
 	/* Slow path: enqueue into ring buffer */
 	q_bytes = atomic_load_explicit(&rc->q_bytes, memory_order_relaxed);
 	q_bytes_max = atomic_load_explicit(&rc->q_bytes_max,
@@ -481,4 +566,5 @@ void rate_ctl_update(struct rate_ctl *rc, const struct rate_ctl_cfg *cfg)
 
 	rc->tcp_priority = cfg->tcp_priority;
 	rc->min_non_tcp_ratio = cfg->min_non_tcp_ratio;
+	atomic_store(&rc->pacing_burst, (uint64_t)cfg->pacing_burst);
 }

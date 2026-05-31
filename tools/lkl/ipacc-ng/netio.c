@@ -165,10 +165,22 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 	/* Send: WAN side goes through rate control; LAN side direct TX */
 	if (adp->role == NETIO_ROLE_WAN) {
 		if (adp->ctx->cfg.rate.enabled) {
-			int rc = rate_ctl_enqueue(&adp->ctx->rate_ctl, frame, frame_len,
-					      RATE_CTL_CLASS_TCP, adp->ctx->wan_netio);
-			if (rc <= 0)
-				return rc; /* tell LKL TX was not accepted */
+			/*
+			 * rate_ctl_enqueue takes ownership of the
+			 * frame: it either sends it directly (fast
+			 * path), enqueues it for the drain thread, or
+			 * deliberately drops it (RED / queue full).
+			 * In all cases return NETDEV_TX_OK so LKL
+			 * frees the skb and keeps the TX queue alive.
+			 * Returning -1 on a deliberate drop permanently
+			 * stalls the virtio TX queue — see virtio.c
+			 * virtio_process_queue which breaks but never
+			 * calls virtio_req_complete on error.
+			 */
+			(void)rate_ctl_enqueue(&adp->ctx->rate_ctl,
+					       frame, frame_len,
+					       RATE_CTL_CLASS_TCP,
+					       adp->ctx->wan_netio);
 		} else {
 			int rc = ipacc_netio_tx(adp->ctx->wan_netio,
 					 frame, frame_len);

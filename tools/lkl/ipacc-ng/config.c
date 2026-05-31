@@ -43,6 +43,7 @@ enum {
 	OPT_TCP_PRIORITY,
 	OPT_MIN_NON_TCP_RATIO,
 	OPT_ENABLE_RATE_CTL,
+	OPT_PACING_BURST,
 	OPT_LOG_LEVEL,
 	OPT_LOG_FILE,
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
@@ -73,6 +74,7 @@ static struct option long_options[] = {
 	{"tcp-priority",      required_argument, 0, OPT_TCP_PRIORITY},
 	{"min-non-tcp-ratio", required_argument, 0, OPT_MIN_NON_TCP_RATIO},
 	{"enable-rate-ctl",  no_argument,       0, OPT_ENABLE_RATE_CTL},
+	{"pacing-burst",     required_argument, 0, OPT_PACING_BURST},
 	{"log-level",         required_argument, 0, OPT_LOG_LEVEL},
 	{"log-file",          required_argument, 0, OPT_LOG_FILE},
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
@@ -187,6 +189,7 @@ static void set_defaults(struct ipacc_cfg *cfg)
 	cfg->rate.red_max_p = 0.1;
 	cfg->rate.red_w_q = 0.002;
 	cfg->rate.burst_factor = 2;
+	cfg->rate.pacing_burst = 50000;		/* 50KB per TX batch */
 	cfg->rate.tcp_priority = 1;
 	cfg->rate.min_non_tcp_ratio = 0.1;
 
@@ -322,6 +325,8 @@ int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path)
 			cfg->rate.red_w_q = atof(value);
 		} else if (!strcmp(key, "burst_factor")) {
 			cfg->rate.burst_factor = atoi(value);
+		} else if (!strcmp(key, "pacing_burst")) {
+			cfg->rate.pacing_burst = atoi(value);
 		} else if (!strcmp(key, "enable_rate_ctl")) {
 			cfg->rate.enabled = atoi(value);
 		} else if (!strcmp(key, "tcp_priority")) {
@@ -535,6 +540,9 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 			break;
 		case OPT_BURST_FACTOR:
 			cfg->rate.burst_factor = atoi(optarg);
+			break;
+		case OPT_PACING_BURST:
+			cfg->rate.pacing_burst = atoi(optarg);
 			break;
 		case OPT_TCP_PRIORITY:
 			cfg->rate.tcp_priority = atoi(optarg);
