@@ -44,6 +44,9 @@ enum {
 	OPT_MIN_NON_TCP_RATIO,
 	OPT_ENABLE_RATE_CTL,
 	OPT_PACING_BURST,
+#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
+	OPT_FORWARD_ONLY,
+#endif
 	OPT_LOG_LEVEL,
 	OPT_LOG_FILE,
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
@@ -75,6 +78,9 @@ static struct option long_options[] = {
 	{"min-non-tcp-ratio", required_argument, 0, OPT_MIN_NON_TCP_RATIO},
 	{"enable-rate-ctl",  no_argument,       0, OPT_ENABLE_RATE_CTL},
 	{"pacing-burst",     required_argument, 0, OPT_PACING_BURST},
+#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
+	{"forward-only",     no_argument,       0, OPT_FORWARD_ONLY},
+#endif
 	{"log-level",         required_argument, 0, OPT_LOG_LEVEL},
 	{"log-file",          required_argument, 0, OPT_LOG_FILE},
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
@@ -194,6 +200,9 @@ static void set_defaults(struct ipacc_cfg *cfg)
 	cfg->rate.min_non_tcp_ratio = 0.1;
 
 	/* Other defaults */
+#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
+	cfg->forward_only = 0;
+#endif
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	cfg->test_mode = 0;
 	cfg->net.wan_fd = -1;
@@ -399,6 +408,10 @@ static void print_usage(const char *prog)
 	       " (%%), default: 10\n"
 	       "  --enable-rate-ctl       Enable rate control module"
 	       " (default: disabled)\n"
+#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
+	       "  --forward-only          Transparent L2 bridge: forward all"
+	       " packets directly\n"
+#endif
 	       "  --log-level <level>      Log level: debug|info|warn|err"
 	       " (default: info)\n"
 	       "  --log-file <path>        Log file path"
@@ -544,6 +557,11 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 		case OPT_PACING_BURST:
 			cfg->rate.pacing_burst = atoi(optarg);
 			break;
+#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
+		case OPT_FORWARD_ONLY:
+			cfg->forward_only = 1;
+			break;
+#endif
 		case OPT_TCP_PRIORITY:
 			cfg->rate.tcp_priority = atoi(optarg);
 			break;

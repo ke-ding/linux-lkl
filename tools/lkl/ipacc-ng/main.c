@@ -62,6 +62,22 @@ int ipacc_init(struct ipacc_ctx *ctx)
 {
 	char cmdline[256];
 
+	/*
+	 * The AF_PACKET socket send buffer must be large enough
+	 * to hold BDP₍one-way₎ worth of sk_buffs, otherwise the
+	 * socket blocks (EAGAIN) long before the downstream
+	 * shaper queue fills.  Raise the host limit so the
+	 * per-socket SO_SNDBUF (256 MB) takes effect.
+	 */
+	{
+		FILE *f = fopen("/proc/sys/net/core/wmem_max", "w");
+
+		if (f) {
+			fprintf(f, "268435456\n");	/* 256 MB */
+			fclose(f);
+		}
+	}
+
 	/* 1. Create netio backends */
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	if (ctx->cfg.test_mode) {
@@ -371,7 +387,10 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		goto err_rate_ctl;
 	}
 
-	/* 6. Register TCP hooks on both netdevs */
+	/* 6. Register TCP hooks on both netdevs (skip in forward-only mode) */
+#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
+	if (!ctx->cfg.forward_only) {
+#endif
 	if (tcp_hook_register(ctx->lan_nd_id, TCP_HOOK_LAN) < 0) {
 		ipacc_log(LOG_ERR, "Failed to register LAN TCP hook");
 		goto err_lkl;
@@ -387,6 +406,9 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		ipacc_log(LOG_ERR, "lkl_proxy_init failed");
 		goto err_lkl;
 	}
+#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
+	} /* !ctx->cfg.forward_only */
+#endif
 
 	/* 8. Bring interfaces UP */
 	if (lkl_if_up(lkl_netdev_get_ifindex(ctx->lan_nd_id)) < 0) {
@@ -434,7 +456,10 @@ void ipacc_run(struct ipacc_ctx *ctx)
 	 */
 	while (ctx->sig.running) {
 		/* Handle proxy events (accept, relay, timeout) */
-		lkl_proxy_poll(ctx);
+#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
+		if (!ctx->cfg.forward_only)
+#endif
+			lkl_proxy_poll(ctx);
 
 		/* Check signal flags */
 		if (ctx->sig.terminate)
@@ -457,11 +482,17 @@ void ipacc_shutdown(struct ipacc_ctx *ctx)
 	ipacc_stats_dump(ctx);
 
 	/* 2. Stop accept, clean up all sessions, close epoll */
-	lkl_proxy_shutdown(ctx);
+#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
+	if (!ctx->cfg.forward_only) {
+#endif
+		lkl_proxy_shutdown(ctx);
 
-	/* 3. Unregister TCP hooks */
-	tcp_hook_unregister(lan_nd_id, TCP_HOOK_LAN);
+		/* 3. Unregister TCP hooks */
+		tcp_hook_unregister(lan_nd_id, TCP_HOOK_LAN);
 	tcp_hook_unregister(wan_nd_id, TCP_HOOK_WAN);
+#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
+	}
+#endif
 
 	/* 4. Halt LKL kernel (triggers poll thread exit + netdev cleanup) */
 	lkl_sys_halt();

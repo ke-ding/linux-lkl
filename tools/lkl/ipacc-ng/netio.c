@@ -225,7 +225,11 @@ static int adapter_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 		  ptype, pkt_len,
 		  adp->role == NETIO_ROLE_LAN ? "LAN" : "WAN");
 
+#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
+	if (!adp->ctx->cfg.forward_only && ptype == PKT_TCP) {
+#else
 	if (ptype == PKT_TCP) {
+#endif
 		uint32_t _s = ntohl(info.tuple.src_ip);
 		uint32_t _d = ntohl(info.tuple.dst_ip);
 		ipacc_log(LOG_DEBUG, "rx TCP: %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u syn=%d len=%d role=%s",

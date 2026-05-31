@@ -39,6 +39,7 @@ struct ipacc_cfg {
 	uint64_t		lkl_memory_mb;
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	int			test_mode;
+	int			forward_only;	/* bypass LKL, bridge LAN↔WAN */
 #endif
 	char			config_file[256];
 };
