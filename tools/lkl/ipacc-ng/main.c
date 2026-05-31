@@ -63,17 +63,65 @@ int ipacc_init(struct ipacc_ctx *ctx)
 	char cmdline[256];
 
 	/*
-	 * The AF_PACKET socket send buffer must be large enough
-	 * to hold BDP₍one-way₎ worth of sk_buffs, otherwise the
-	 * socket blocks (EAGAIN) long before the downstream
-	 * shaper queue fills.  Raise the host limit so the
-	 * per-socket SO_SNDBUF (256 MB) takes effect.
+	 * 0. Compute BDP and set host wmem_max BEFORE creating AF_PACKET
+	 *    sockets so SO_SNDBUF takes effect.
+	 *
+	 *    AF_PACKET socket send buffer sizing:
+	 *      Each packet sent via sendto() stays in the socket send
+	 *      buffer until the kernel TX-completes it — with a netem
+	 *      qdisc, that takes one_way (= RTT/2) of delay.  At rate
+	 *      BW bytes/sec the steady-state buffer occupancy is
+	 *      one_way_BDP = BW × RTT/2 = BDP / 2.
+	 *
+	 *      The kernel doubles the SO_SNDBUF value, so to achieve
+	 *      effective buffer = one_way_BDP we set:
+	 *        SO_SNDBUF = one_way_BDP / 2 = BDP / 4
+	 *
+	 *      Lower bound: 256 KB (above the kernel default of ~208 KB,
+	 *      enough for a pacing_burst batch + a few MTU frames).
+	 *      No hard upper bound — BDP/4 scales naturally with the
+	 *      configured bandwidth and RTT.  (With pacing enabled the
+	 *      actual buffer occupancy is bounded by pacing_burst,
+	 *      far below BDP/4, so the effective footprint is modest.)
 	 */
 	{
-		FILE *f = fopen("/proc/sys/net/core/wmem_max", "w");
+		uint64_t bdp, per_buf, one_way;
+		int wan_sndbuf;
+		char wmem_str[32];
+		FILE *f;
 
+		bdp = BDP_BYTES(ctx->cfg.rate.wan_bandwidth_bps,
+				ctx->cfg.rate.wan_rtt_ms);
+
+		/* per_buf = 2 × BDP for LKL TCP buffer sizing */
+		per_buf = bdp * 2;
+		if (per_buf < 256 * 1024ULL)
+			per_buf = 256 * 1024ULL;
+		if (per_buf > 256ULL * 1024 * 1024)
+			per_buf = 256ULL * 1024 * 1024;
+		ctx->per_socket_buf = per_buf;
+
+		/*
+		 * SO_SNDBUF = one_way_BDP / 2:
+		 *   one_way_BDP = BDP / 2  (half the round-trip time)
+		 *   kernel doubles SO_SNDBUF → effective = one_way_BDP
+		 *   → set SO_SNDBUF = one_way_BDP / 2 = BDP / 4
+		 */
+		one_way = bdp / 2;
+		wan_sndbuf = (int)(one_way / 2);
+		if (wan_sndbuf < 256 * 1024)
+			wan_sndbuf = 256 * 1024;
+
+		/*
+		 * wmem_max must be >= 2 × SO_SNDBUF for the setsockopt
+		 * to take effect.  Set it to one_way_BDP (= 4 × SO_SNDBUF)
+		 * for headroom.
+		 */
+		snprintf(wmem_str, sizeof(wmem_str), "%lu",
+			 (unsigned long)one_way);
+		f = fopen("/proc/sys/net/core/wmem_max", "w");
 		if (f) {
-			fprintf(f, "268435456\n");	/* 256 MB */
+			fprintf(f, "%s\n", wmem_str);
 			fclose(f);
 		}
 	}
@@ -119,12 +167,26 @@ int ipacc_init(struct ipacc_ctx *ctx)
 				  ctx->cfg.net.wan_ifname);
 			goto err_lan_netio;
 		}
+		/*
+		 * Size the AF_PACKET send buffer: one_way_BDP / 2.
+		 *   one_way_BDP = BDP / 2 = per_socket_buf / 4
+		 *   kernel doubles SO_SNDBUF → effective = one_way_BDP
+		 *   → SO_SNDBUF = one_way_BDP / 2 = per_socket_buf / 8
+		 * Lower bound 256 KB ensures a pacing_burst batch + headroom.
+		 */
+		if (ctx->cfg.net.io_mode == IO_MODE_RAWSOCK &&
+		    ctx->wan_netio->fd >= 0) {
+			int sndbuf = (int)(ctx->per_socket_buf / 8);
+			if (sndbuf < 256 * 1024)
+				sndbuf = 256 * 1024;
+			setsockopt(ctx->wan_netio->fd, SOL_SOCKET,
+				   SO_SNDBUF, &sndbuf, sizeof(sndbuf));
+		}
 	}
 
 	/*
 	 * 2. Compute BDP-derived parameters before LKL boot.
-	 *    per_socket_buf   = clamp(2*BDP, 64KB, 256MB)
-	 *    rmem/wmem_max    = per_buf (enough to cover tcp_{r,w}mem max)
+	 *    rmem/wmem_max    = per_buf (LKL kernel sysctl, not host)
 	 *    tcp_wmem default = max(64K, per_buf/16)
 	 *    initcwnd         = BDP_mss / 16 (4 RTT convergence to pipe-full)
 	 *    limit_output_bytes = BDP (not 2*BDP — BBR pacing is primary TSQ)
@@ -139,11 +201,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		bdp = BDP_BYTES(ctx->cfg.rate.wan_bandwidth_bps,
 				ctx->cfg.rate.wan_rtt_ms);
 
-		per_buf = bdp * 2;
-		if (per_buf < SESS_BUF_MIN)
-			per_buf = SESS_BUF_MIN;
-		if (per_buf > SESS_BUF_MAX)
-			per_buf = SESS_BUF_MAX;
+		per_buf = ctx->per_socket_buf;  /* pre-computed above */
 		ctx->per_socket_buf = per_buf;
 
 		if (2 * bdp > SESS_BUF_MAX)
