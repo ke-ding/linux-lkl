@@ -536,6 +536,12 @@ void ipacc_shutdown(struct ipacc_ctx *ctx)
 
 	ipacc_log(LOG_INFO, "shutting down...");
 
+	/*
+	 * Block adapter callbacks from injecting packets into LKL
+	 * while we tear down sessions, hooks, and the kernel itself.
+	 */
+	ctx->sig.shutting_down = 1;
+
 	/* 1. Output final statistics BEFORE tearing anything down */
 	ipacc_stats_dump(ctx);
 
@@ -552,20 +558,45 @@ void ipacc_shutdown(struct ipacc_ctx *ctx)
 	}
 #endif
 
-	/* 4. Halt LKL kernel (triggers poll thread exit + netdev cleanup) */
+	/*
+	 * 4. Stop the pacing drain thread BEFORE halting LKL.
+	 *    lkl_sys_halt() triggers adapter_free → nio->ops->free(nio)
+	 *    which tears down the netio backend.  If the drain thread is
+	 *    concurrently calling ipacc_netio_tx() on the same netio,
+	 *    that's a use-after-free → SIGSEGV.
+	 */
+	if (ctx->cfg.pacing.enabled)
+		pacing_stop(&ctx->pacing);
+
+	/*
+	 * 5. Halt LKL kernel (triggers poll thread exit + netdev cleanup).
+	 *    adapter callbacks check sig.shutting_down and return
+	 *    immediately, preventing packet injection during halt.
+	 */
 	lkl_sys_halt();
 
-	/* 5. Destroy pacer (drain queues + free memory) */
+	/*
+	 * 6. Destroy tables that adapter callbacks may access.
+	 *    Must happen AFTER lkl_sys_halt() — while LKL is alive,
+	 *    adapter_tx / adapter_rx can fire and access ipmac,
+	 *    mac_pending, and session_registry.  Destroying them
+	 *    before halting causes use-after-free and SIGSEGV.
+	 */
+	ipmac_table_destroy(&ctx->ipmac);
+	session_registry_destroy(&ctx->sessions);
+	mac_pending_destroy(&ctx->mac_pending);
+
+	/* 7. Destroy pacer (drain queues + free memory) */
 	if (ctx->cfg.pacing.enabled)
 		pacing_destroy(&ctx->pacing);
 
-	/* 6. Destroy netio backends (poll threads already exited) */
+	/* 8. Destroy netio backends (poll threads already exited) */
 	ipacc_netio_destroy(ctx->wan_netio);
 	ctx->wan_netio = NULL;
 	ipacc_netio_destroy(ctx->lan_netio);
 	ctx->lan_netio = NULL;
 
-	/* 7. Log completion */
+	/* 9. Log completion */
 	ipacc_log(LOG_INFO, "shutdown complete");
 }
 

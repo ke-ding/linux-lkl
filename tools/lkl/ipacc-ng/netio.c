@@ -80,6 +80,13 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 
 	adp = container_of(nd, struct ipacc_netio_adapter, nd);
 
+	/*
+	 * Drop packets when shutting down — LKL is being halted and
+	 * ipmac / pacing / netio may already be torn down.
+	 */
+	if (adp->ctx->sig.shutting_down)
+		return 0;
+
 	frame = iov_to_flat(iov, cnt, &frame_len,
 			    adp->flat_buf, sizeof(adp->flat_buf));
 	if (frame_len < 14)
@@ -212,6 +219,13 @@ static int adapter_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 
 	adp = container_of(nd, struct ipacc_netio_adapter, nd);
 
+	/*
+	 * Drop packets when shutting down — LKL is being halted and
+	 * injecting frames into its iov would access freed memory.
+	 */
+	if (adp->ctx->sig.shutting_down)
+		return -1;
+
 	n = adp->nio->ops->rx(adp->nio, &pkt, &pkt_len, 1);
 	if (n <= 0)
 		return -1;
@@ -313,6 +327,10 @@ static int adapter_poll(struct lkl_netdev *nd)
 	struct ipacc_netio_adapter *adp;
 
 	adp = container_of(nd, struct ipacc_netio_adapter, nd);
+
+	if (adp->ctx->sig.shutting_down)
+		return 0;
+
 	return adp->nio->ops->poll(adp->nio, -1);
 }
 
@@ -321,6 +339,10 @@ static void adapter_poll_hup(struct lkl_netdev *nd)
 	struct ipacc_netio_adapter *adp;
 
 	adp = container_of(nd, struct ipacc_netio_adapter, nd);
+
+	if (adp->ctx->sig.shutting_down)
+		return;
+
 	adp->nio->ops->poll_hup(adp->nio);
 }
 

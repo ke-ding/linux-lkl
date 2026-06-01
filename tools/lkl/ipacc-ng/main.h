@@ -20,6 +20,7 @@ struct ipacc_sig {
 	volatile sig_atomic_t terminate;
 	volatile sig_atomic_t stats;
 	volatile sig_atomic_t running;
+	volatile sig_atomic_t shutting_down;
 };
 
 /* Error codes */

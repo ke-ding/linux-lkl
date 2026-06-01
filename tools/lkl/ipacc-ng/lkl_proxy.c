@@ -1387,7 +1387,11 @@ int lkl_proxy_poll(struct ipacc_ctx *ctx)
  * 1. Close listen sockets (remove from epoll, close)
  * 2. Collect all sessions under lock, release lock, close each session
  * 3. Close epoll fd
- * 4. Destroy session registry
+ *
+ * NOTE: ipmac_table_destroy, session_registry_destroy, and
+ * mac_pending_destroy are called from ipacc_shutdown() AFTER
+ * lkl_sys_halt(), because adapter_tx / adapter_rx may access
+ * these tables while LKL is still alive.
  */
 void lkl_proxy_shutdown(struct ipacc_ctx *ctx)
 {
@@ -1456,12 +1460,12 @@ void lkl_proxy_shutdown(struct ipacc_ctx *ctx)
 		ctx->epoll_fd = -1;
 	}
 
-	/* Destroy IP->MAC mapping table */
-	ipmac_table_destroy(&ctx->ipmac);
-
-	/* Destroy session registry and MAC pending table */
-	session_registry_destroy(&ctx->sessions);
-	mac_pending_destroy(&ctx->mac_pending);
+	/*
+	 * NOTE: ipmac_table_destroy, session_registry_destroy, and
+	 * mac_pending_destroy are now called from ipacc_shutdown()
+	 * AFTER lkl_sys_halt(), because adapter_tx / adapter_rx
+	 * may access these tables while LKL is still alive.
+	 */
 
 	ipacc_log(LOG_INFO, "proxy shutdown complete");
 }

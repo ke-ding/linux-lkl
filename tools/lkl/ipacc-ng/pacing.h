@@ -75,6 +75,7 @@ struct pacing_cfg {
 
 int  pacing_init(struct pacing *p, const struct pacing_cfg *cfg,
 		 struct ipacc_netio *wan_nio);
+void pacing_stop(struct pacing *p);
 void pacing_destroy(struct pacing *p);
 int  pacing_enqueue(struct pacing *p, void *pkt, int len, int class);
 

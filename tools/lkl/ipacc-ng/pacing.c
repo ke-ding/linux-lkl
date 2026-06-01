@@ -419,7 +419,7 @@ int pacing_init(struct pacing *p, const struct pacing_cfg *cfg,
 	return 0;
 }
 
-void pacing_destroy(struct pacing *p)
+void pacing_stop(struct pacing *p)
 {
 	if (!p)
 		return;
@@ -429,6 +429,14 @@ void pacing_destroy(struct pacing *p)
 		lkl_host_ops.thread_join(p->drain_tid);
 		p->drain_tid = 0;
 	}
+}
+
+void pacing_destroy(struct pacing *p)
+{
+	if (!p)
+		return;
+
+	pacing_stop(p);
 
 	/* Drain thread has joined — queue access is now single-threaded */
 	spsc_drain_all(p->tcp_queue, &p->tcp_head, &p->tcp_tail,
