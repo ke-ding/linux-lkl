@@ -29,7 +29,7 @@ MODULE_SRCS  = $(IPACC_DIR)/classify.c
 MODULE_SRCS += $(IPACC_DIR)/config.c
 MODULE_SRCS += $(IPACC_DIR)/log.c
 MODULE_SRCS += $(IPACC_DIR)/session.c
-MODULE_SRCS += $(IPACC_DIR)/rate_ctl.c
+MODULE_SRCS += $(IPACC_DIR)/pacing.c
 MODULE_SRCS += $(IPACC_DIR)/tcp_hook.c
 MODULE_SRCS += $(IPACC_DIR)/lkl_proxy.c
 MODULE_SRCS += $(IPACC_DIR)/stats.c
@@ -40,7 +40,7 @@ MODULE_OBJS = $(MODULE_SRCS:.c=.o)
 TEST_TARGETS  = test_classify
 TEST_TARGETS += test_config
 TEST_TARGETS += test_session
-TEST_TARGETS += test_rate_ctl
+TEST_TARGETS += test_pacing
 TEST_TARGETS += test_log
 TEST_TARGETS += test_stats
 TEST_TARGETS += test_proxy
@@ -68,20 +68,20 @@ test_config: test_config.c test_common.h $(IPACC_DIR)/config.o $(IPACC_DIR)/log.
 test_session: test_session.c test_common.h $(IPACC_DIR)/session.o $(IPACC_DIR)/log.o
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/session.o $(IPACC_DIR)/log.o $(LDFLAGS)
 
-test_rate_ctl: test_rate_ctl.c test_common.h $(IPACC_DIR)/rate_ctl.o $(IPACC_DIR)/log.o
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/rate_ctl.o $(IPACC_DIR)/log.o $(LDFLAGS)
+test_pacing: test_pacing.c test_common.h $(IPACC_DIR)/pacing.o $(IPACC_DIR)/log.o
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/pacing.o $(IPACC_DIR)/log.o $(LDFLAGS)
 
 test_log: test_log.c test_common.h $(IPACC_DIR)/log.o
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/log.o $(LDFLAGS)
 
-test_stats: test_stats.c test_common.h $(IPACC_DIR)/stats.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/rate_ctl.o $(IPACC_DIR)/log.o
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/stats.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/rate_ctl.o $(IPACC_DIR)/log.o $(LDFLAGS)
+test_stats: test_stats.c test_common.h $(IPACC_DIR)/stats.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/pacing.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/stats.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/pacing.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o $(LDFLAGS)
 
-test_proxy: test_proxy.c test_common.h $(IPACC_DIR)/tcp_hook.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/rate_ctl.o $(IPACC_DIR)/log.o
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/tcp_hook.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/rate_ctl.o $(IPACC_DIR)/log.o $(LDFLAGS)
+test_proxy: test_proxy.c test_common.h $(IPACC_DIR)/tcp_hook.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/pacing.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/tcp_hook.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/pacing.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o $(LDFLAGS)
 
-test_scps: test_scps.c test_common.h $(IPACC_DIR)/config.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/stats.o $(IPACC_DIR)/log.o $(IPACC_DIR)/rate_ctl.o
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/config.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/stats.o $(IPACC_DIR)/log.o $(IPACC_DIR)/rate_ctl.o $(LDFLAGS)
+test_scps: test_scps.c test_common.h $(IPACC_DIR)/config.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/stats.o $(IPACC_DIR)/log.o $(IPACC_DIR)/pacing.o $(IPACC_DIR)/ipmac.o
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/config.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/stats.o $(IPACC_DIR)/log.o $(IPACC_DIR)/pacing.o $(IPACC_DIR)/ipmac.o $(LDFLAGS)
 
 # Run all tests
 run: all

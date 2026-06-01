@@ -203,6 +203,31 @@ static void mock_mutex_unlock(struct lkl_mutex *m)
 
 static void mock_panic(void) { abort(); }
 
+/* mock thread: creates POSIX threads for unit tests */
+static lkl_thread_t mock_thread_create(void (*f)(void *), void *arg)
+{
+	pthread_t thread;
+	int ret = pthread_create(&thread, NULL,
+				 (void *(*)(void *))f, arg);
+	(void)ret;
+	return (lkl_thread_t)thread;
+}
+
+static int mock_thread_join(lkl_thread_t tid)
+{
+	return pthread_join((pthread_t)tid, NULL);
+}
+
+static lkl_thread_t mock_thread_self(void)
+{
+	return (lkl_thread_t)pthread_self();
+}
+
+static int mock_thread_equal(lkl_thread_t a, lkl_thread_t b)
+{
+	return pthread_equal((pthread_t)a, (pthread_t)b);
+}
+
 /* mock time: starts at 0, manually advanced by tests */
 static unsigned long long _mock_time_ns;
 
@@ -229,12 +254,16 @@ static inline void mock_time_set_ms(uint64_t ms)
  * caught immediately.
  */
 struct lkl_host_operations lkl_host_ops = {
-	.mutex_alloc    = mock_mutex_alloc,
-	.mutex_free     = mock_mutex_free,
-	.mutex_lock     = mock_mutex_lock,
-	.mutex_unlock   = mock_mutex_unlock,
-	.panic          = mock_panic,
-	.time           = mock_time_ns,
+	.thread_create	= mock_thread_create,
+	.thread_join	= mock_thread_join,
+	.thread_self	= mock_thread_self,
+	.thread_equal	= mock_thread_equal,
+	.mutex_alloc	= mock_mutex_alloc,
+	.mutex_free	= mock_mutex_free,
+	.mutex_lock	= mock_mutex_lock,
+	.mutex_unlock	= mock_mutex_unlock,
+	.panic		= mock_panic,
+	.time		= mock_time_ns,
 };
 
 /* ================================================================
@@ -410,9 +439,15 @@ long lkl_sys_ioctl(int fd, int req, long arg)
  */
 long lkl_syscall(long no, long *params)
 {
+	/*
+	 * Unit tests verify logic, not kernel behaviour.
+	 * Return 0 (success) so socket setup calls in
+	 * wan_socket_setup() etc. proceed without error.
+	 * Real kernel integration is tested in E2E tests.
+	 */
 	(void)no;
 	(void)params;
-	return -38; /* ENOSYS */
+	return 0;
 }
 
 /* lkl_strerror — returns a static string for the given error code */

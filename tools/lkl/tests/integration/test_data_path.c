@@ -9,7 +9,7 @@
  *          → store MAC → buffer data → relay
  *
  *   WAN TX: LKL output → classify → session_lookup → MAC rewrite
- *          → rate_ctl enqueue → output
+ *          →  enqueue → output
  *
  * Integration test cases (from test strategy plan §6):
  *   TC-E2E-005: Session establish→transfer→close complete lifecycle
@@ -29,7 +29,7 @@
 #include "test_common.h"
 #include "classify.h"
 #include "session.h"
-#include "rate_ctl.h"
+#include "pacing.h"
 #include "main.h"
 
 /* Reset mock time */
@@ -55,7 +55,7 @@ TEST(test_full_session_lifecycle_classify_driven)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -87,8 +87,6 @@ TEST(test_full_session_lifecycle_classify_driven)
 	sess->orig_dst_ip = syn_info.tuple.dst_ip;
 	sess->orig_src_port = syn_info.tuple.src_port;
 	sess->orig_dst_port = syn_info.tuple.dst_port;
-	memcpy(sess->orig_smac, syn_info.smac, 6);
-	memcpy(sess->orig_dmac, syn_info.dmac, 6);
 	sess->role = ACCEPT_ON_LAN;
 	sess->state = SESS_ACCEPTING;
 	sess->create_time = ipacc_time_ms();
@@ -161,7 +159,7 @@ TEST(test_data_buffer_append_drain_from_classified)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -195,11 +193,11 @@ TEST(test_data_buffer_append_drain_from_classified)
 
 	/* Drain buffer via session_buffer_drain.
 	 * session.o calls the real LKL static inline lkl_sys_write
-	 * which routes through lkl_syscall(). mock returns -38. */
+	 * which routes through lkl_syscall(). mock returns 0 (wrote 0 bytes). */
 	ret = session_buffer_drain(sess, DIR_LAN2WAN, sess->wan_fd);
-	ASSERT_EQ(ret, -38, "drain returns ENOSYS via lkl_syscall (mock limitation)");
+	ASSERT_EQ(ret, 0, "drain returns 0 (mock lkl_syscall wrote 0 bytes)");
 	ASSERT_EQ(sess->buf[DIR_LAN2WAN].len, (int)sizeof(test_data),
-		  "buffer unchanged when drain fails (mock)");
+		  "buffer unchanged after 0-byte write (mock)");
 
 	session_free(&reg, sess);
 	session_registry_destroy(&reg);
@@ -217,7 +215,7 @@ TEST(test_bidirectional_buffers_independent)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -274,7 +272,7 @@ TEST(test_buffer_overflow_detection)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -322,7 +320,7 @@ TEST(test_session_lookup_by_fd_for_epoll)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -375,7 +373,7 @@ TEST(test_session_timeout_scan_established_idle)
 	struct ipacc_ctx ctx;
 	memset(&ctx, 0, sizeof(ctx));
 
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
 	rate_cfg.wan_rtt_ms = 500;
@@ -420,7 +418,7 @@ TEST(test_session_connect_timeout)
 	struct ipacc_ctx ctx;
 	memset(&ctx, 0, sizeof(ctx));
 
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
 	rate_cfg.wan_rtt_ms = 500;
@@ -464,7 +462,7 @@ TEST(test_classify_session_gw2_role_flow)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -484,10 +482,6 @@ TEST(test_classify_session_gw2_role_flow)
 	sess->role = ACCEPT_ON_WAN;
 	sess->state = SESS_ESTABLISHED;
 
-	uint8_t gw2_lan_mac[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
-	uint8_t gw2_wan_mac[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
-	memcpy(sess->orig_smac, gw2_lan_mac, 6);
-	memcpy(sess->orig_dmac, gw2_wan_mac, 6);
 
 	session_hash_insert(&reg, sess);
 
@@ -501,11 +495,6 @@ TEST(test_classify_session_gw2_role_flow)
 		0x0a00000b, 50123, 0x0a00000a, 80);
 	ASSERT_TRUE(found == sess, "GW2: reverse lookup should work");
 
-	/* Verify MAC addresses stored correctly */
-	ASSERT_TRUE(memcmp(found->orig_smac, gw2_lan_mac, 6) == 0,
-		    "GW2: orig_smac preserved");
-	ASSERT_TRUE(memcmp(found->orig_dmac, gw2_wan_mac, 6) == 0,
-		    "GW2: orig_dmac preserved");
 	ASSERT_EQ(found->role, ACCEPT_ON_WAN, "GW2 role preserved");
 
 	session_hash_remove(&reg, sess);

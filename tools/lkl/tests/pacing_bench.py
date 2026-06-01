@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-rate_ctl_bench.py — standalone rate_ctl performance benchmark.
+pacing_bench.py — standalone pacing performance benchmark.
 
 Architecture:
   client_ns (iperf3 -c)
      ↕ veth
-  gw (--forward-only --enable-rate-ctl)   ← single ipacc-ng instance
+  gw (--forward-only (pacing on by default))   ← single ipacc-ng instance
      ↕ veth + tc netem
   server_ns (iperf3 -s)
 
@@ -13,9 +13,9 @@ Uses tc-netem on the WAN veth peer to simulate delay/loss/jitter.
 No second gateway, no socketpair relay, no TCP proxy overhead.
 
 Usage:
-  sudo python3 rate_ctl_bench.py --bw 100 --rtt 50
-  sudo python3 rate_ctl_bench.py --bw 100 --rtt 300 --loss 1 --duration 30
-  sudo python3 rate_ctl_bench.py --bw 50 --rtt 500 --pacing-burst 100000
+  sudo python3 pacing_bench.py --bw 100 --rtt 50
+  sudo python3 pacing_bench.py --bw 100 --rtt 300 --loss 1 --duration 30
+  sudo python3 pacing_bench.py --bw 50 --rtt 500 --pacing-burst 100000
 """
 
 import argparse
@@ -87,7 +87,7 @@ def setup_wan_sim(args):
     """
     bw_mbps = args.bw
 
-    # Bandwidth shaping is handled by rate_ctl itself.
+    # Bandwidth shaping is handled by the pacing module.
     burst_kb = int(bw_mbps * 125)
     if burst_kb < 10:
         burst_kb = 10
@@ -111,8 +111,8 @@ def setup_wan_sim(args):
 
 
 def start_gateway(args):
-    """Start ipacc-ng in forward-only mode with rate_ctl enabled."""
-    log_path = "/tmp/rate_ctl_bench_gw.log"
+    """Start ipacc-ng in forward-only mode with pacing (on by default)."""
+    log_path = "/tmp/pacing_bench_gw.log"
     cmd = [
         str(IPACC_BIN),
         "--lan", LAN_VETH,
@@ -122,7 +122,7 @@ def start_gateway(args):
         "--log-file", log_path,
         "--wan-bandwidth", str(args.bw),
         "--wan-rtt", str(max(args.rtt, 1)),
-        "--enable-rate-ctl",
+        
         "--pacing-burst", str(args.pacing_burst),
         "--forward-only",
     ]
@@ -227,7 +227,7 @@ def cleanup(gw_proc=None):
         subprocess.run(["ip", "link", "del", link], check=False)
 
     # Remove temp logs
-    for f in ["/tmp/rate_ctl_bench_gw.log", "/tmp/iperf3-bench-server.log"]:
+    for f in ["/tmp/pacing_bench_gw.log", "/tmp/iperf3-bench-server.log"]:
         try:
             os.remove(f)
         except OSError:
@@ -238,7 +238,7 @@ def cleanup(gw_proc=None):
 
 def main():
     parser = argparse.ArgumentParser(
-        description="rate_ctl standalone benchmark")
+        description="pacing standalone benchmark")
     parser.add_argument("--bw", type=int, default=100,
                         help="WAN bandwidth in Mbps (default: 100)")
     parser.add_argument("--rtt", type=int, default=50,
@@ -250,10 +250,7 @@ def main():
     parser.add_argument("--duration", type=int, default=10,
                         help="iperf3 test duration in seconds (default: 10)")
     parser.add_argument("--pacing-burst", type=int, default=50000,
-                        help="rate_ctl pacing burst in bytes (default: 50000)")
-    parser.add_argument("--burst-factor", type=int, default=2,
-                        help="Token bucket burst factor (default: 2)")
-    parser.add_argument("--json", action="store_true",
+                        help="pacing pacing burst in bytes (default: 50000)")
                         help="Output results as JSON")
     parser.add_argument("--no-cleanup", action="store_true",
                         help="Leave netns/veth after test for debugging")
@@ -297,7 +294,7 @@ def main():
     except Exception as e:
         print(f"ERROR: {e}", file=sys.stderr)
         # Print gateway log if available
-        log_path = "/tmp/rate_ctl_bench_gw.log"
+        log_path = "/tmp/pacing_bench_gw.log"
         if os.path.exists(log_path):
             with open(log_path) as f:
                 print(f.read()[-2000:], file=sys.stderr)

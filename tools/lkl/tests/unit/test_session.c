@@ -17,7 +17,7 @@
  */
 #include "test_common.h"
 #include "session.h"
-#include "rate_ctl.h"
+#include "pacing.h"
 #include "main.h"
 
 /* Reset mock time at start of each test */
@@ -51,7 +51,7 @@ TEST(test_session_registry_init)
 TEST(test_session_alloc_within_limit)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -93,7 +93,7 @@ TEST(test_session_alloc_within_limit)
 TEST(test_session_max_limit_enforced)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -128,7 +128,7 @@ TEST(test_session_max_limit_enforced)
 TEST(test_session_initial_state_is_free_or_default)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -174,7 +174,7 @@ TEST(test_session_state_enum_values)
 TEST(test_session_buffer_sized_by_bdp)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000; /* 100 Mbps */
@@ -221,7 +221,7 @@ TEST(test_session_buffer_sized_by_bdp)
 TEST(test_session_buffer_bidirectional_independence)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -263,7 +263,7 @@ TEST(test_session_buffer_bidirectional_independence)
 TEST(test_session_buffer_overflow_rejected)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -321,7 +321,7 @@ TEST(test_session_buffer_reset)
 TEST(test_session_hash_insert_and_lookup)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -362,7 +362,7 @@ TEST(test_session_hash_insert_and_lookup)
 TEST(test_session_lookup_by_fd)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -396,7 +396,7 @@ TEST(test_session_lookup_by_fd)
 TEST(test_session_free_releases_resources)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -439,25 +439,22 @@ TEST(test_mac_pending_store_and_lookup)
 	tuple.src_port = 12345;
 	tuple.dst_port = 80;
 
-	uint8_t smac[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
-	uint8_t dmac[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
-
-	int ret = mac_pending_store(&tbl, &tuple, smac, dmac, 0, 0, 0);
+	int ret = mac_pending_store(&tbl, &tuple);
 	ASSERT_EQ(ret, 0, "mac_pending_store should succeed");
 	ASSERT_EQ(tbl.count, 1, "table count should be 1");
 
-	/* Look up */
-	uint8_t out_smac[6], out_dmac[6];
-	int out_has_vlan;
-	uint16_t out_tpid, out_tci;
+	/* Verify entry was stored by checking 4-tuple match */
+	ASSERT_EQ(tbl.entries[0].src_ip, tuple.src_ip,
+		  "stored src_ip should match");
+	ASSERT_EQ(tbl.entries[0].dst_ip, tuple.dst_ip,
+		  "stored dst_ip should match");
+	ASSERT_EQ(tbl.entries[0].src_port, tuple.src_port,
+		  "stored src_port should match");
+	ASSERT_EQ(tbl.entries[0].dst_port, tuple.dst_port,
+		  "stored dst_port should match");
+	ASSERT_EQ(tbl.entries[0].used, 1, "entry should be marked used");
 
-	ret = mac_pending_lookup_tx(&tbl, tuple.src_ip, tuple.src_port,
-				 out_smac, out_dmac,
-				 &out_has_vlan, &out_tpid, &out_tci);
-	ASSERT_EQ(ret, 0, "mac_pending_lookup should succeed");
-	/* mac_pending_lookup_tx swaps smac/dmac for the TX direction */
-	ASSERT_TRUE(memcmp(out_smac, dmac, 6) == 0, "SMAC swapped to stored dmac");
-	ASSERT_TRUE(memcmp(out_dmac, smac, 6) == 0, "DMAC swapped to stored smac");
+	mac_pending_destroy(&tbl);
 }
 
 TEST(test_mac_pending_timeout_eviction)
@@ -473,9 +470,7 @@ TEST(test_mac_pending_timeout_eviction)
 	tuple.src_port = 12345;
 	tuple.dst_port = 80;
 
-	uint8_t smac[6] = {0}, dmac[6] = {0};
-
-	mac_pending_store(&tbl, &tuple, smac, dmac, 0, 0, 0);
+	mac_pending_store(&tbl, &tuple);
 	ASSERT_EQ(tbl.count, 1, "count should be 1 after store");
 
 	/* Advance past timeout and evict */
@@ -483,15 +478,10 @@ TEST(test_mac_pending_timeout_eviction)
 	mac_pending_timeout(&tbl, ipacc_time_ms());
 	ASSERT_EQ(tbl.count, 0, "count should be 0 after timeout eviction");
 
-	/* Lookup should fail after eviction */
-	uint8_t out_smac[6], out_dmac[6];
-	int out_has_vlan;
-	uint16_t out_tpid, out_tci;
+	/* Verify entry is now unused */
+	ASSERT_EQ(tbl.entries[0].used, 0, "entry should be marked unused");
 
-	int ret = mac_pending_lookup_tx(&tbl, tuple.src_ip, tuple.src_port,
-				     out_smac, out_dmac,
-				     &out_has_vlan, &out_tpid, &out_tci);
-	ASSERT_NEQ(ret, 0, "lookup after timeout eviction should fail");
+	mac_pending_destroy(&tbl);
 }
 
 TEST(test_mac_pending_timeout)
@@ -507,9 +497,7 @@ TEST(test_mac_pending_timeout)
 	tuple.src_port = 12345;
 	tuple.dst_port = 80;
 
-	uint8_t smac[6] = {0}, dmac[6] = {0};
-
-	mac_pending_store(&tbl, &tuple, smac, dmac, 0, 0, 0);
+	mac_pending_store(&tbl, &tuple);
 	ASSERT_EQ(tbl.count, 1, "entry should be stored");
 
 	/* Advance time past TTL (5000ms) */
@@ -517,6 +505,8 @@ TEST(test_mac_pending_timeout)
 
 	mac_pending_timeout(&tbl, ipacc_time_ms());
 	ASSERT_EQ(tbl.count, 0, "entry should be removed after TTL expiry");
+
+	mac_pending_destroy(&tbl);
 }
 
 TEST(test_mac_pending_overflow)
@@ -529,7 +519,6 @@ TEST(test_mac_pending_overflow)
 
 	mac_pending_init(&tbl);
 
-	uint8_t smac[6] = {0}, dmac[6] = {0};
 
 	for (int i = 0; i < MAC_PENDING_MAX; i++) {
 		struct five_tuple tuple;
@@ -538,7 +527,7 @@ TEST(test_mac_pending_overflow)
 		tuple.src_port = (uint16_t)(10000 + i);
 		tuple.dst_port = 80;
 
-		int ret = mac_pending_store(&tbl, &tuple, smac, dmac, 0, 0, 0);
+		int ret = mac_pending_store(&tbl, &tuple);
 		ASSERT_EQ(ret, 0, "mac_pending_store should succeed up to limit");
 	}
 
@@ -551,7 +540,7 @@ TEST(test_mac_pending_overflow)
 	overflow_tuple.src_port = 65535;
 	overflow_tuple.dst_port = 80;
 
-	int ret = mac_pending_store(&tbl, &overflow_tuple, smac, dmac, 0, 0, 0);
+	int ret = mac_pending_store(&tbl, &overflow_tuple);
 	ASSERT_NEQ(ret, 0, "mac_pending_store should fail when table is full");
 }
 
@@ -569,7 +558,7 @@ TEST(test_session_connect_timeout_cleans_expired)
 	 * struct-copy bug that plagued the old disabled test.
 	 */
 	struct ipacc_ctx ctx;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -612,7 +601,7 @@ TEST(test_session_keepalive_timeout_cleans_idle)
 	 * keepalive_timeout_ms are cleaned up.
 	 */
 	struct ipacc_ctx ctx;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -650,7 +639,7 @@ TEST(test_session_active_not_timed_out)
 	 * TC-SESS-003: Sessions with recent activity are NOT cleaned up.
 	 */
 	struct ipacc_ctx ctx;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -691,7 +680,7 @@ TEST(test_session_state_transitions_full_lifecycle)
 	 * FREE → ACCEPTING → CONNECTING → ESTABLISHED → HALF_CLOSE → CLOSED
 	 */
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -736,7 +725,7 @@ TEST(test_session_rst_triggers_cleanup)
 	 * from CLOSED state with proper cleanup.
 	 */
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;

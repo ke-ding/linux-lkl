@@ -144,7 +144,7 @@ TEST(test_scps_tp_lan_socket_role_identification)
 	 * for SCPS-TP option injection decisions.
 	 */
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;

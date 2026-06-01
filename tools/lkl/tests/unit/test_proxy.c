@@ -21,7 +21,7 @@
 #include "tcp_hook.h"
 #include "main.h"
 #include "session.h"
-#include "rate_ctl.h"
+#include "pacing.h"
 
 /* ================================================================
  * TC-PROXY-001: TCP hook registration
@@ -79,7 +79,7 @@ TEST(test_tcp_hook_invalid_nd_id)
 TEST(test_proxy_multiple_sessions_independent)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -143,7 +143,7 @@ TEST(test_proxy_multiple_sessions_independent)
 TEST(test_proxy_session_stores_full_five_tuple)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -189,7 +189,7 @@ TEST(test_proxy_session_stores_full_five_tuple)
 TEST(test_proxy_session_bidirectional_counters)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -240,8 +240,8 @@ TEST(test_wan_socket_setup_with_scps_tp)
 	struct ipacc_ctx ctx;
 
 	memset(&ctx, 0, sizeof(ctx));
-	ctx.cfg.rate.wan_bandwidth_bps = 100000000;
-	ctx.cfg.rate.wan_rtt_ms = 500;
+	ctx.cfg.pacing.wan_bandwidth_bps = 100000000;
+	ctx.cfg.pacing.wan_rtt_ms = 500;
 	strncpy(ctx.cfg.tcp.cc_algo, "bbr", sizeof(ctx.cfg.tcp.cc_algo) - 1);
 	ctx.cfg.tcp.keepalive_idle = 60;
 	ctx.cfg.tcp.keepalive_intvl = 10;
@@ -263,8 +263,8 @@ TEST(test_wan_socket_setup_no_scps_tp)
 	struct ipacc_ctx ctx;
 
 	memset(&ctx, 0, sizeof(ctx));
-	ctx.cfg.rate.wan_bandwidth_bps = 100000000;
-	ctx.cfg.rate.wan_rtt_ms = 500;
+	ctx.cfg.pacing.wan_bandwidth_bps = 100000000;
+	ctx.cfg.pacing.wan_rtt_ms = 500;
 	strncpy(ctx.cfg.tcp.cc_algo, "bbr", sizeof(ctx.cfg.tcp.cc_algo) - 1);
 	ctx.cfg.tcp.keepalive_idle = 60;
 	ctx.cfg.tcp.keepalive_intvl = 10;
@@ -283,7 +283,7 @@ TEST(test_wan_socket_setup_no_scps_tp)
 TEST(test_proxy_session_role_gw1)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -304,7 +304,7 @@ TEST(test_proxy_session_role_gw1)
 TEST(test_proxy_session_role_gw2)
 {
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;

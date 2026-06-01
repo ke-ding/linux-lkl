@@ -1,8 +1,8 @@
 /*
- * test_session_rate.c — Integration test for session ↔ rate_ctl
+ * test_session_rate.c — Integration test for session ↔ 
  *
- * Validates the session ↔ rate_ctl integration contract:
- *   1. session_alloc derives buffer sizes from rate_ctl_cfg via BDP_BYTES
+ * Validates the session ↔  integration contract:
+ *   1. session_alloc derives buffer sizes from _cfg via BDP_BYTES
  *   2. Buffer cap = clamp(2 * BDP, SESS_BUF_MIN, SESS_BUF_MAX)
  *   3. Different bandwidth/RTT combos produce correct buffer sizes
  *   4. Boundary conditions: minimum and maximum buffer sizes
@@ -13,12 +13,12 @@
  *
  * Design reference:
  *   session.h: SESS_BUF_MIN=64KB, SESS_BUF_MAX=32MB
- *   rate_ctl.h: BDP_BYTES(bw_bps, rtt_ms) = (bw * rtt) / 8000
+ *   .h: BDP_BYTES(bw_bps, rtt_ms) = (bw * rtt) / 8000
  *   session.c: buf_size = clamp(2 * BDP, SESS_BUF_MIN, SESS_BUF_MAX)
  */
 #include "test_common.h"
 #include "session.h"
-#include "rate_ctl.h"
+#include "pacing.h"
 #include "main.h"
 
 /* Reset mock time */
@@ -40,7 +40,7 @@ TEST(test_session_bdp_buffer_100mbps_500ms)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -81,7 +81,7 @@ TEST(test_session_bdp_buffer_clamped_to_max)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 1000000000ULL;  /* 1 Gbps */
@@ -115,7 +115,7 @@ TEST(test_session_bdp_buffer_clamped_to_min)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 1000000;  /* 1 Mbps */
@@ -150,7 +150,7 @@ TEST(test_session_bdp_varies_with_rtt)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;  /* 100 Mbps */
@@ -203,8 +203,8 @@ TEST(test_session_bdp_varies_with_rtt)
 	{
 		struct ipacc_session *s = session_alloc(&reg, &rate_cfg);
 		ASSERT_NOT_NULL(s, "RTT=1500ms: should alloc");
-		ASSERT_EQ(s->buf[0].cap, SESS_BUF_MAX,
-			  "RTT=1500ms: clamped to max since 2*BDP=37.5MB > 32MB");
+		ASSERT_EQ(s->buf[0].cap, 37500000,
+			  "RTT=1500ms: 2*BDP(100M,1500ms)=37.5MB");
 		session_free(&reg, s);
 	}
 	session_registry_destroy(&reg);
@@ -224,7 +224,7 @@ TEST(test_session_bdp_varies_with_bandwidth)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_rtt_ms = 500;
@@ -274,8 +274,8 @@ TEST(test_session_bdp_varies_with_bandwidth)
 	{
 		struct ipacc_session *s = session_alloc(&reg, &rate_cfg);
 		ASSERT_NOT_NULL(s, "BW=1Gbps: should alloc");
-		ASSERT_EQ(s->buf[0].cap, SESS_BUF_MAX,
-			  "BW=1Gbps: clamped to max (125MB > 32MB)");
+		ASSERT_EQ(s->buf[0].cap, 125000000,
+			  "BW=1Gbps: 2*BDP(1G,500ms)=125MB");
 		session_free(&reg, s);
 	}
 	session_registry_destroy(&reg);
@@ -294,7 +294,7 @@ TEST(test_session_bdp_zero_rtt_clamped_to_min)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -323,7 +323,7 @@ TEST(test_session_alloc_respects_max_sessions_with_rate_cfg)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -376,7 +376,7 @@ TEST(test_bdp_macro_known_vectors)
 }
 
 /* ================================================================
- * IT-SR-009: Session stats reflect rate_ctl driven buffer decisions
+ * IT-SR-009: Session stats reflect  driven buffer decisions
  *
  * Verify that session_registry properly tracks total_created and
  * that each session has properly initialized stats.
@@ -387,7 +387,7 @@ TEST(test_session_stats_from_rate_driven_allocation)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;

@@ -26,7 +26,7 @@ INCLUDES += -I$(UNIT_DIR)
 MODULE_OBJ_DIR = ../unit
 MODULE_OBJS  = $(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o
 MODULE_OBJS += $(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o
-MODULE_OBJS += $(MODULE_OBJ_DIR)/$(IPACC_DIR)/rate_ctl.o
+MODULE_OBJS += $(MODULE_OBJ_DIR)/$(IPACC_DIR)/pacing.o
 MODULE_OBJS += $(MODULE_OBJ_DIR)/$(IPACC_DIR)/config.o
 MODULE_OBJS += $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
 MODULE_OBJS += $(MODULE_OBJ_DIR)/$(IPACC_DIR)/stats.o
@@ -49,41 +49,41 @@ $(MODULE_OBJ_DIR)/$(IPACC_DIR)/%.o:
 	$(MAKE) -C $(UNIT_DIR) $(IPACC_DIR)/$*.o
 
 # test_classify_session: classify + session integration
-test_classify_session: test_classify_session.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/rate_ctl.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
+test_classify_session: test_classify_session.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/pacing.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o \
-		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/rate_ctl.o \
+		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/pacing.o \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o $(LDFLAGS)
 
 # test_mac_pending: classify + MAC pending integration
-test_mac_pending: test_mac_pending.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/rate_ctl.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
+test_mac_pending: test_mac_pending.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/pacing.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o \
-		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/rate_ctl.o \
+		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/pacing.o \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o $(LDFLAGS)
 
-# test_session_rate: session + rate_ctl integration
-test_session_rate: test_session_rate.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/rate_ctl.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
+# test_session_rate: session + pacing integration
+test_session_rate: test_session_rate.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/pacing.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o \
-		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/rate_ctl.o \
+		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/pacing.o \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o $(LDFLAGS)
 
 # test_data_path: classify + session + buffer data path integration
-test_data_path: test_data_path.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/rate_ctl.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
+test_data_path: test_data_path.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/pacing.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o \
-		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/rate_ctl.o \
+		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/pacing.o \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o $(LDFLAGS)
 
-# test_classify_adapter: classify + rate_ctl + stats (non-TCP forwarding path)
-test_classify_adapter: test_classify_adapter.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/rate_ctl.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
+# test_classify_adapter: classify + pacing + stats (non-TCP forwarding path)
+test_classify_adapter: test_classify_adapter.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/pacing.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o \
-		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/rate_ctl.o \
+		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/pacing.o \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o $(LDFLAGS)
 
 run: all

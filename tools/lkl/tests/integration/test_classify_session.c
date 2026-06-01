@@ -17,7 +17,7 @@
 #include "test_common.h"
 #include "classify.h"
 #include "session.h"
-#include "rate_ctl.h"
+#include "pacing.h"
 
 /* Reset mock time */
 static void reset_test_time(void)
@@ -38,7 +38,7 @@ TEST(test_classify_syn_to_session_insert_lookup)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -76,8 +76,6 @@ TEST(test_classify_syn_to_session_insert_lookup)
 	sess->orig_dst_ip = info.tuple.dst_ip;
 	sess->orig_src_port = info.tuple.src_port;
 	sess->orig_dst_port = info.tuple.dst_port;
-	memcpy(sess->orig_smac, info.smac, 6);
-	memcpy(sess->orig_dmac, info.dmac, 6);
 
 	/* Step 3: hash insert */
 	session_hash_insert(&reg, sess);
@@ -112,7 +110,7 @@ TEST(test_classify_tcp_ack_to_session_lookup)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -172,7 +170,7 @@ TEST(test_classify_non_tcp_bypasses_session)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -255,7 +253,7 @@ TEST(test_classify_vlan_syn_to_session)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -336,7 +334,7 @@ TEST(test_classify_multiple_syns_independent_sessions)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -411,7 +409,7 @@ TEST(test_session_cache_coherence_with_interleaved_access)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;

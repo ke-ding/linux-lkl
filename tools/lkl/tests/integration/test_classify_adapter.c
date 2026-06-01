@@ -1,10 +1,11 @@
+#include <unistd.h>
 /*
  * test_classify_adapter.c — Component test for classify → non-TCP forwarding
  *
- * Tests the complete non-TCP forwarding data path (classify → rate_ctl or
+ * Tests the complete non-TCP forwarding data path (classify →  or
  * direct TX), covering the logic formerly in adapter_rx() / adapter_tx()
  * in netio.c.  No LKL kernel needed — uses mock netio ops and a real
- * rate_ctl instance.
+ *  instance.
  *
  * Test cases from scps-tp-test-strategy-plan.md:
  *   TC-FWD-001  — Non-TCP LAN→WAN L2 forwarding
@@ -14,13 +15,13 @@
  *   TC-RATE-004 — Non-TCP traffic passes through rate control
  *
  * Cross-module integration:
- *   classify → rate_ctl / direct TX → stats
+ *   classify →  / direct TX → stats
  */
 
 #include "test_common.h"
 #include "classify.h"
 #include "session.h"
-#include "rate_ctl.h"
+#include "pacing.h"
 #include "main.h"
 #include "netio.h"
 
@@ -78,7 +79,7 @@ static void reset_mock_state(void)
  * Simulated non-TCP forwarding — mirrors adapter_rx() logic in netio.c:
  *
  *   classify → non-TCP:
- *     LAN→WAN: rate_ctl_enqueue(RATE_CTL_CLASS_NON_TCP, wan_netio)
+ *     LAN→WAN: pacing_enqueue(PACING_CLASS_NON_TCP, wan_netio)
  *     WAN→LAN: ipacc_netio_tx(lan_netio)
  *
  * The real code is in netio.c adapter_rx() lines 192-204.  We replicate
@@ -86,12 +87,11 @@ static void reset_mock_state(void)
  * paths without needing a running LKL instance.
  * ================================================================ */
 
-static int forward_non_tcp_lan_to_wan(struct rate_ctl *rc,
+static int forward_non_tcp_lan_to_wan(struct pacing *rc,
 				      struct ipacc_netio *wan_nio,
 				      const void *frame, int len)
 {
-	return rate_ctl_enqueue(rc, (void *)frame, len,
-				RATE_CTL_CLASS_NON_TCP, wan_nio);
+	return pacing_enqueue(rc, (void *)frame, len, PACING_CLASS_NON_TCP);
 }
 
 static int forward_non_tcp_wan_to_lan(struct ipacc_netio *lan_nio,
@@ -106,7 +106,7 @@ static int forward_non_tcp_wan_to_lan(struct ipacc_netio *lan_nio,
  * ================================================================ */
 
 static int classify_and_forward_non_tcp(void *frame, int len, int direction,
-					struct rate_ctl *rc,
+					struct pacing *rc,
 					struct ipacc_netio *wan_nio,
 					struct ipacc_netio *lan_nio,
 					struct pkt_info *out_info)
@@ -143,27 +143,21 @@ static struct ipacc_ctx *setup_test_ctx(void)
 	ctx->lan_netio = &mock_lan;
 	ctx->wan_netio = &mock_wan;
 
-	struct rate_ctl_cfg rate_cfg;
+	struct pacing_cfg pacing_cfg_val;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
-	rate_cfg.red_min_th_pct = 20.0;
-	rate_cfg.red_max_th_pct = 80.0;
-	rate_cfg.red_max_p = 0.1;
-	rate_cfg.red_w_q = 0.002;
-	rate_cfg.burst_factor = 2;
-	rate_cfg.tcp_priority = 1;
-	rate_cfg.min_non_tcp_ratio = 0.1;
+	memset(&pacing_cfg_val, 0, sizeof(pacing_cfg_val));
+	pacing_cfg_val.wan_bandwidth_bps = 100000000;
+	pacing_cfg_val.wan_rtt_ms = 500;
+	pacing_cfg_val.max_non_tcp_pct = 10;
 
-	rate_ctl_init(&ctx->rate_ctl, &rate_cfg);
+	pacing_init(&ctx->pacing, &pacing_cfg_val, ctx->wan_netio);
 
 	return ctx;
 }
 
 static void teardown_test_ctx(struct ipacc_ctx *ctx)
 {
-	rate_ctl_destroy(&ctx->rate_ctl);
+	pacing_destroy(&ctx->pacing);
 	lkl_host_ops.mutex_free(mock_lan.tx_lock);
 	lkl_host_ops.mutex_free(mock_wan.tx_lock);
 	mock_lan.tx_lock = NULL;
@@ -172,11 +166,11 @@ static void teardown_test_ctx(struct ipacc_ctx *ctx)
 }
 
 /* ================================================================
- * IT-CA-001: Classify + forward UDP LAN→WAN through rate_ctl
+ * IT-CA-001: Classify + forward UDP LAN→WAN through 
  *
  * TC-FWD-001: Non-TCP LAN→WAN L2 forwarding
  *   A UDP frame classified as PKT_NON_TCP on the LAN side should be
- *   enqueued through rate_ctl for WAN output.
+ *   enqueued through  for WAN output.
  * ================================================================ */
 
 TEST(test_classify_forward_udp_lan_to_wan)
@@ -244,15 +238,16 @@ TEST(test_classify_forward_udp_lan_to_wan)
 	ASSERT_EQ(info.pkt_type, PKT_NON_TCP, "pkt_info type is PKT_NON_TCP");
 	ASSERT_FALSE(info.is_syn, "UDP should not have SYN flag");
 
-	/* Forward via LAN→WAN path through rate_ctl */
-	uint64_t enq_before = ctx->rate_ctl.stats.pkts_sent_total;
-	int ret = forward_non_tcp_lan_to_wan(&ctx->rate_ctl, ctx->wan_netio,
+	/* Forward via LAN→WAN path through  */
+	uint64_t enq_before = ctx->pacing.stats.pkts_sent_total;
+	int ret = forward_non_tcp_lan_to_wan(&ctx->pacing, ctx->wan_netio,
 					      frame, sizeof(frame));
-	ASSERT_EQ(ret, 0, "rate_ctl_enqueue should succeed");
+	ASSERT_EQ(ret, 0, "pacing_enqueue should succeed");
 
 	/* Drain to actually send, since the token bucket is full on init */
-	rate_ctl_drain(&ctx->rate_ctl, ctx->wan_netio);
-	ASSERT_GT(ctx->rate_ctl.stats.pkts_sent_total, enq_before,
+	/* pacing drain runs automatically in its thread */
+	usleep(100000); /* 100ms — let drain thread process */
+	ASSERT_GT(ctx->pacing.stats.pkts_sent_total, enq_before,
 		  "non-TCP enqueue + drain should send at least one pkt");
 
 	teardown_test_ctx(ctx);
@@ -263,7 +258,7 @@ TEST(test_classify_forward_udp_lan_to_wan)
  *
  * TC-FWD-006: Non-TCP WAN→LAN forwarding
  *   An ICMP frame arriving on WAN should be forwarded directly
- *   to the LAN netio without going through rate_ctl.
+ *   to the LAN netio without going through .
  * ================================================================ */
 
 TEST(test_classify_forward_icmp_wan_to_lan)
@@ -328,7 +323,7 @@ TEST(test_classify_forward_icmp_wan_to_lan)
 
 	ASSERT_EQ(ptype, PKT_NON_TCP, "ICMP should classify as PKT_NON_TCP");
 
-	/* Forward via WAN→LAN path (direct TX, no rate_ctl) */
+	/* Forward via WAN→LAN path (direct TX, no ) */
 	int ret = forward_non_tcp_wan_to_lan(ctx->lan_netio, frame,
 					      sizeof(frame));
 	ASSERT_EQ(ret, (int)sizeof(frame), "WAN→LAN direct TX should succeed");
@@ -408,13 +403,13 @@ TEST(test_classify_forward_content_byte_exact)
 }
 
 /* ================================================================
- * IT-CA-005: Non-TCP forwarding through rate_ctl (stats verification)
+ * IT-CA-005: Non-TCP forwarding through  (stats verification)
  *
  * TC-RATE-004: Rate control covers all non-TCP traffic.
- *   After forwarding, rate_ctl stats must reflect the enqueued packet.
+ *   After forwarding,  stats must reflect the enqueued packet.
  * ================================================================ */
 
-TEST(test_classify_forward_rate_ctl_stats)
+TEST(test_classify_forward_pacing_stats)
 {
 	struct ipacc_ctx *ctx = setup_test_ctx();
 
@@ -431,14 +426,15 @@ TEST(test_classify_forward_rate_ctl_stats)
 		frame[23] = 17; /* protocol = UDP */
 	}
 
-	uint64_t sent_before = ctx->rate_ctl.stats.pkts_sent_total;
+	uint64_t sent_before = ctx->pacing.stats.pkts_sent_total;
 
-	int ret = forward_non_tcp_lan_to_wan(&ctx->rate_ctl, ctx->wan_netio,
+	int ret = forward_non_tcp_lan_to_wan(&ctx->pacing, ctx->wan_netio,
 					      frame, sizeof(frame));
-	ASSERT_EQ(ret, 0, "rate_ctl_enqueue should succeed");
+	ASSERT_EQ(ret, 0, "pacing_enqueue should succeed");
 
-	rate_ctl_drain(&ctx->rate_ctl, ctx->wan_netio);
-	ASSERT_GT(ctx->rate_ctl.stats.pkts_sent_total, sent_before,
+	/* pacing drain runs automatically in its thread */
+	usleep(100000); /* 100ms — let drain thread process */
+	ASSERT_GT(ctx->pacing.stats.pkts_sent_total, sent_before,
 		  "pkts_sent_total incremented after drain");
 
 	teardown_test_ctx(ctx);
@@ -628,7 +624,7 @@ TEST(test_classify_forward_tcp_not_handled_by_non_tcp_path)
 	struct pkt_info info;
 	int ret = classify_and_forward_non_tcp(syn_frame, syn_len,
 					       NETIO_ROLE_LAN,
-					       &ctx->rate_ctl,
+					       &ctx->pacing,
 					       ctx->wan_netio, ctx->lan_netio,
 					       &info);
 
@@ -668,13 +664,14 @@ TEST(test_classify_forward_bidirectional_non_tcp)
 	wan_frame[14] = 0x45;
 	wan_frame[23] = 1; /* ICMP */
 
-	/* LAN→WAN: goes through rate_ctl */
-	uint64_t enq_before = ctx->rate_ctl.stats.pkts_sent_total;
-	forward_non_tcp_lan_to_wan(&ctx->rate_ctl, ctx->wan_netio,
+	/* LAN→WAN: goes through  */
+	uint64_t enq_before = ctx->pacing.stats.pkts_sent_total;
+	forward_non_tcp_lan_to_wan(&ctx->pacing, ctx->wan_netio,
 				    lan_frame, sizeof(lan_frame));
-	rate_ctl_drain(&ctx->rate_ctl, ctx->wan_netio);
-	ASSERT_GT(ctx->rate_ctl.stats.pkts_sent_total, enq_before,
-		  "LAN→WAN non-TCP sent through rate_ctl");
+	/* pacing drain runs automatically in its thread */
+	usleep(100000); /* 100ms — let drain thread process */
+	ASSERT_GT(ctx->pacing.stats.pkts_sent_total, enq_before,
+		  "LAN→WAN non-TCP sent through ");
 
 	/* WAN→LAN: direct TX */
 	forward_non_tcp_wan_to_lan(ctx->lan_netio, wan_frame,
@@ -707,7 +704,7 @@ TEST(test_classify_forward_stats_counters)
 	frame1[14] = 0x45;
 	frame1[23] = 17; /* UDP */
 
-	forward_non_tcp_lan_to_wan(&ctx->rate_ctl, ctx->wan_netio,
+	forward_non_tcp_lan_to_wan(&ctx->pacing, ctx->wan_netio,
 				    frame1, sizeof(frame1));
 	ctx->stats.bytes_non_tcp_lan2wan += sizeof(frame1);
 
@@ -742,7 +739,7 @@ int main(void)
 	RUN_TEST(test_classify_forward_icmp_wan_to_lan);
 	RUN_TEST(test_classify_forward_preserves_mac);
 	RUN_TEST(test_classify_forward_content_byte_exact);
-	RUN_TEST(test_classify_forward_rate_ctl_stats);
+	RUN_TEST(test_classify_forward_pacing_stats);
 	RUN_TEST(test_classify_forward_arp);
 	RUN_TEST(test_classify_forward_vlan_non_tcp);
 	RUN_TEST(test_classify_forward_mixed_non_tcp_sequence);
