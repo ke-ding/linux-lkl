@@ -35,15 +35,11 @@ enum {
 	OPT_IO_MODE,
 	OPT_LKL_MEMORY,
 	OPT_SCPS_TP,
-	OPT_RED_MIN_TH,
-	OPT_RED_MAX_TH,
-	OPT_RED_MAX_P,
-	OPT_RED_W_Q,
-	OPT_BURST_FACTOR,
-	OPT_TCP_PRIORITY,
-	OPT_MIN_NON_TCP_RATIO,
-	OPT_ENABLE_RATE_CTL,
 	OPT_PACING_BURST,
+	OPT_PACING_INTERVAL,
+	OPT_QUEUE_FACTOR,
+	OPT_MAX_NON_TCP_PCT,
+	OPT_DISABLE_PACING,
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	OPT_FORWARD_ONLY,
 #endif
@@ -69,15 +65,11 @@ static struct option long_options[] = {
 	{"io-mode",           required_argument, 0, OPT_IO_MODE},
 	{"lkl-memory",        required_argument, 0, OPT_LKL_MEMORY},
 	{"scps-tp",           required_argument, 0, OPT_SCPS_TP},
-	{"red-min-th",        required_argument, 0, OPT_RED_MIN_TH},
-	{"red-max-th",        required_argument, 0, OPT_RED_MAX_TH},
-	{"red-max-p",         required_argument, 0, OPT_RED_MAX_P},
-	{"red-w-q",           required_argument, 0, OPT_RED_W_Q},
-	{"burst-factor",      required_argument, 0, OPT_BURST_FACTOR},
-	{"tcp-priority",      required_argument, 0, OPT_TCP_PRIORITY},
-	{"min-non-tcp-ratio", required_argument, 0, OPT_MIN_NON_TCP_RATIO},
-	{"enable-rate-ctl",  no_argument,       0, OPT_ENABLE_RATE_CTL},
 	{"pacing-burst",     required_argument, 0, OPT_PACING_BURST},
+	{"pacing-interval",  required_argument, 0, OPT_PACING_INTERVAL},
+	{"queue-factor",     required_argument, 0, OPT_QUEUE_FACTOR},
+	{"max-non-tcp-pct",  required_argument, 0, OPT_MAX_NON_TCP_PCT},
+	{"disable-pacing",   no_argument,       0, OPT_DISABLE_PACING},
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	{"forward-only",     no_argument,       0, OPT_FORWARD_ONLY},
 #endif
@@ -188,16 +180,12 @@ static void set_defaults(struct ipacc_cfg *cfg)
 	cfg->log.level = LOG_INFO;
 	cfg->log.path[0] = '\0';	/* stderr */
 
-	/* Rate control defaults */
-	cfg->rate.enabled = 0;		/* disabled by default */
-	cfg->rate.red_min_th_pct = 20.0;
-	cfg->rate.red_max_th_pct = 80.0;
-	cfg->rate.red_max_p = 0.1;
-	cfg->rate.red_w_q = 0.002;
-	cfg->rate.burst_factor = 2;
-	cfg->rate.pacing_burst = 50000;		/* 50KB per TX batch */
-	cfg->rate.tcp_priority = 1;
-	cfg->rate.min_non_tcp_ratio = 0.1;
+	/* Pacing defaults — enabled by default, use --disable-pacing to turn off */
+	cfg->pacing.enabled = 1;
+	cfg->pacing.pacing_burst = 0;		/* 0 = auto (derived from BW) */
+	cfg->pacing.pacing_interval_us = 0;	/* 0 = auto (1000us) */
+	cfg->pacing.queue_factor = 0;		/* 0 = auto (8x) */
+	cfg->pacing.max_non_tcp_pct = 10;	/* 10% max non-TCP share */
 
 	/* Other defaults */
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
@@ -279,7 +267,7 @@ int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path)
 			double tmp;
 
 			if (parse_double(value, &tmp) == 0)
-				cfg->rate.wan_bandwidth_bps =
+				cfg->pacing.wan_bandwidth_bps =
 					(uint64_t)(tmp * 1000000.0);
 			else
 				fprintf(stderr,
@@ -289,7 +277,7 @@ int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path)
 			int tmp;
 
 			if (parse_int(value, &tmp) == 0)
-				cfg->rate.wan_rtt_ms = tmp;
+				cfg->pacing.wan_rtt_ms = tmp;
 			else
 				fprintf(stderr,
 					"config:%d: bad wan_rtt '%s'\n",
@@ -324,24 +312,15 @@ int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path)
 			cfg->lkl_memory_mb = (uint64_t)atoi(value);
 		} else if (!strcmp(key, "scps_tp")) {
 			cfg->tcp.scps_tp = atoi(value);
-		} else if (!strcmp(key, "red_min_th")) {
-			cfg->rate.red_min_th_pct = atof(value);
-		} else if (!strcmp(key, "red_max_th")) {
-			cfg->rate.red_max_th_pct = atof(value);
-		} else if (!strcmp(key, "red_max_p")) {
-			cfg->rate.red_max_p = atof(value) / 100.0;
-		} else if (!strcmp(key, "red_w_q")) {
-			cfg->rate.red_w_q = atof(value);
-		} else if (!strcmp(key, "burst_factor")) {
-			cfg->rate.burst_factor = atoi(value);
 		} else if (!strcmp(key, "pacing_burst")) {
-			cfg->rate.pacing_burst = atoi(value);
-		} else if (!strcmp(key, "enable_rate_ctl")) {
-			cfg->rate.enabled = atoi(value);
-		} else if (!strcmp(key, "tcp_priority")) {
-			cfg->rate.tcp_priority = atoi(value);
-		} else if (!strcmp(key, "min_non_tcp_ratio")) {
-			cfg->rate.min_non_tcp_ratio = atof(value) / 100.0;
+			cfg->pacing.pacing_burst = atoi(value);
+		} else if (!strcmp(key, "pacing_interval")) {
+			cfg->pacing.pacing_interval_us = atoi(value);
+		} else if (!strcmp(key, "queue_factor")) {
+			cfg->pacing.queue_factor = atoi(value);
+		} else if (!strcmp(key, "disable_pacing")) {
+			cfg->pacing.enabled = !atoi(value);
+			cfg->pacing.max_non_tcp_pct = atoi(value);
 		} else if (!strcmp(key, "log_level")) {
 			lvl = parse_log_level(value);
 			if (lvl >= 0)
@@ -391,23 +370,16 @@ static void print_usage(const char *prog)
 	       "  --lkl-memory <mb>        LKL kernel memory"
 	       " (default: 0=auto)\n"
 	       "  --scps-tp <0|1>          SCPS-TP Option 20"
-	       " (default: 1)\n"
-	       "  --red-min-th <pct>       RED min threshold"
-	       " (%% of WAN BW), default: 20\n"
-	       "  --red-max-th <pct>       RED max threshold"
-	       " (%% of WAN BW), default: 80\n"
-	       "  --red-max-p <pct>        RED max drop probability"
+	       "  --pacing-burst <bytes>   Max bytes per pacing tick"
+	       " (default: auto)\n"
+	       "  --pacing-interval <us>    Idle poll interval in us"
+	       " (default: auto=1000)\n"
+	       "  --queue-factor <n>        TCP queue multiplier"
+	       " (default: auto=8)\n"
+	       "  --max-non-tcp-pct <pct>   Max non-TCP bandwidth share"
 	       " (%%), default: 10\n"
-	       "  --red-w-q <w>            RED EWMA weight"
-	       " (default: 0.002)\n"
-	       "  --burst-factor <n>       Token Bucket burst factor"
-	       " (default: 2)\n"
-	       "  --tcp-priority <0|1>     TCP priority sending"
-	       " (default: 1)\n"
-	       "  --min-non-tcp-ratio <pct> Min non-TCP bandwidth ratio"
-	       " (%%), default: 10\n"
-	       "  --enable-rate-ctl       Enable rate control module"
-	       " (default: disabled)\n"
+	       "  --disable-pacing          Disable pacing module"
+	       " (default: pacing enabled)\n"
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	       "  --forward-only          Transparent L2 bridge: forward all"
 	       " packets directly\n"
@@ -457,7 +429,6 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 			strncpy(cfg->config_file, argv[i + 1],
 				sizeof(cfg->config_file) - 1);
 			cfg->config_file[sizeof(cfg->config_file) - 1] = '\0';
-			break;
 		}
 	}
 
@@ -476,8 +447,8 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 
 		opt = getopt_long(argc, argv, "h", long_options, &idx);
 		if (opt == -1)
-			break;
 
+			break;
 		switch (opt) {
 		case 'h':
 			print_usage(argv[0]);
@@ -498,7 +469,7 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 			double tmp;
 
 			if (parse_double(optarg, &tmp) == 0)
-				cfg->rate.wan_bandwidth_bps =
+				cfg->pacing.wan_bandwidth_bps =
 					(uint64_t)(tmp * 1000000.0);
 			break;
 		}
@@ -506,7 +477,7 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 			int tmp;
 
 			if (parse_int(optarg, &tmp) == 0)
-				cfg->rate.wan_rtt_ms = tmp;
+				cfg->pacing.wan_rtt_ms = tmp;
 			break;
 		}
 		case OPT_MAX_SESSIONS: {
@@ -539,37 +510,25 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 		case OPT_SCPS_TP:
 			cfg->tcp.scps_tp = atoi(optarg);
 			break;
-		case OPT_RED_MIN_TH:
-			cfg->rate.red_min_th_pct = atof(optarg);
-			break;
-		case OPT_RED_MAX_TH:
-			cfg->rate.red_max_th_pct = atof(optarg);
-			break;
-		case OPT_RED_MAX_P:
-			cfg->rate.red_max_p = atof(optarg) / 100.0;
-			break;
-		case OPT_RED_W_Q:
-			cfg->rate.red_w_q = atof(optarg);
-			break;
-		case OPT_BURST_FACTOR:
-			cfg->rate.burst_factor = atoi(optarg);
-			break;
 		case OPT_PACING_BURST:
-			cfg->rate.pacing_burst = atoi(optarg);
+			cfg->pacing.pacing_burst = atoi(optarg);
+			break;
+		case OPT_PACING_INTERVAL:
+			cfg->pacing.pacing_interval_us = atoi(optarg);
+			break;
+		case OPT_QUEUE_FACTOR:
+			cfg->pacing.queue_factor = atoi(optarg);
 			break;
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 		case OPT_FORWARD_ONLY:
 			cfg->forward_only = 1;
 			break;
 #endif
-		case OPT_TCP_PRIORITY:
-			cfg->rate.tcp_priority = atoi(optarg);
+		case OPT_MAX_NON_TCP_PCT:
+			cfg->pacing.max_non_tcp_pct = atoi(optarg);
 			break;
-		case OPT_MIN_NON_TCP_RATIO:
-			cfg->rate.min_non_tcp_ratio = atof(optarg) / 100.0;
-			break;
-		case OPT_ENABLE_RATE_CTL:
-			cfg->rate.enabled = 1;
+		case OPT_DISABLE_PACING:
+			cfg->pacing.enabled = 0;
 			break;
 		case OPT_LOG_LEVEL:
 			lvl = parse_log_level(optarg);
@@ -587,8 +546,8 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 			break;
 		case OPT_WAN_FD:
 			cfg->net.wan_fd = atoi(optarg);
-#endif
 			break;
+#endif
 		case OPT_CONFIG:
 			/* Already handled in first pass, update for
 			 * consistency in case getopt encounters it again.
@@ -637,12 +596,12 @@ int ipacc_cfg_validate(const struct ipacc_cfg *cfg)
 		}
 	}
 
-	if (cfg->rate.wan_bandwidth_bps == 0) {
+	if (cfg->pacing.wan_bandwidth_bps == 0) {
 		fprintf(stderr, "wan-bandwidth must be > 0\n");
 		return -1;
 	}
 
-	if (cfg->rate.wan_rtt_ms <= 0 || cfg->rate.wan_rtt_ms > 10000) {
+	if (cfg->pacing.wan_rtt_ms <= 0 || cfg->pacing.wan_rtt_ms > 10000) {
 		fprintf(stderr, "wan-rtt must be in 1..10000 ms\n");
 		return -1;
 	}
@@ -652,32 +611,10 @@ int ipacc_cfg_validate(const struct ipacc_cfg *cfg)
 		return -1;
 	}
 
-	if (cfg->rate.enabled) {
-		if (cfg->rate.red_min_th_pct <= 0 ||
-		    cfg->rate.red_min_th_pct >= cfg->rate.red_max_th_pct) {
-			fprintf(stderr, "red-min-th must be > 0 and < red-max-th\n");
-			return -1;
-		}
-
-		if (cfg->rate.red_max_p < 0.0 || cfg->rate.red_max_p > 1.0) {
-			fprintf(stderr, "red-max-p must be in [0.0, 1.0]\n");
-			return -1;
-		}
-
-		if (cfg->rate.red_w_q < 0.001 || cfg->rate.red_w_q > 0.01) {
-			fprintf(stderr, "red-w-q must be in [0.001, 0.01]\n");
-			return -1;
-		}
-
-		if (cfg->rate.min_non_tcp_ratio < 0.0 ||
-		    cfg->rate.min_non_tcp_ratio > 1.0) {
-			fprintf(stderr,
-				"min-non-tcp-ratio must be in [0.0, 1.0]\n");
-			return -1;
-		}
-
-		if (cfg->rate.burst_factor < 1) {
-			fprintf(stderr, "burst-factor must be >= 1\n");
+	if (cfg->pacing.enabled) {
+		if (cfg->pacing.max_non_tcp_pct < 0 ||
+		    cfg->pacing.max_non_tcp_pct > 100) {
+			fprintf(stderr, "max-non-tcp-pct must be in [0, 100]\n");
 			return -1;
 		}
 	}

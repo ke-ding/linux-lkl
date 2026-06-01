@@ -13,7 +13,7 @@
 #include "session.h"
 #include "tcp_hook.h"
 #include "lkl_proxy.h"
-#include "rate_ctl.h"
+#include "pacing.h"
 
 struct ipacc_ctx *g_ctx;
 
@@ -90,8 +90,8 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		char wmem_str[32];
 		FILE *f;
 
-		bdp = BDP_BYTES(ctx->cfg.rate.wan_bandwidth_bps,
-				ctx->cfg.rate.wan_rtt_ms);
+		bdp = BDP_BYTES(ctx->cfg.pacing.wan_bandwidth_bps,
+				ctx->cfg.pacing.wan_rtt_ms);
 
 		/* per_buf = 2 × BDP for LKL TCP buffer sizing */
 		per_buf = bdp * 2;
@@ -198,8 +198,8 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		int n, initcwnd, ret;
 		char buf[256];
 
-		bdp = BDP_BYTES(ctx->cfg.rate.wan_bandwidth_bps,
-				ctx->cfg.rate.wan_rtt_ms);
+		bdp = BDP_BYTES(ctx->cfg.pacing.wan_bandwidth_bps,
+				ctx->cfg.pacing.wan_rtt_ms);
 
 		per_buf = ctx->per_socket_buf;  /* pre-computed above */
 		ctx->per_socket_buf = per_buf;
@@ -390,7 +390,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		 * queued to the device.  BDP-sized limit lets BBR
 		 * build a full window without TSQ artificially
 		 * clamping the output rate.  BBR pacing is the
-		 * primary rate control; TSQ is a safety net.
+		 * primary pacer; TSQ is a safety net.
 		 */
 		snprintf(buf, sizeof(buf), "%llu",
 			 (unsigned long long)bdp);
@@ -421,15 +421,15 @@ int ipacc_init(struct ipacc_ctx *ctx)
 	}
 
 	/*
-	 * 4. Initialize rate control before creating netdevs.
+	 * 4. Initialize pacing before creating netdevs.
 	 * Poll threads start as soon as lkl_netdev_add runs;
-	 * rate_ctl must be ready or adapter_rx will dereference
+	 * pacing must be ready or adapter_rx will dereference
 	 * NULL rc->lock on incoming packets.
 	 */
-	if (ctx->cfg.rate.enabled) {
-		if (rate_ctl_init(&ctx->rate_ctl, &ctx->cfg.rate,
+	if (ctx->cfg.pacing.enabled) {
+		if (pacing_init(&ctx->pacing, &ctx->cfg.pacing,
 				  ctx->wan_netio) < 0) {
-			ipacc_log(LOG_ERR, "rate_ctl_init failed");
+			ipacc_log(LOG_ERR, "pacing_init failed");
 			goto err_lkl;
 		}
 	}
@@ -437,12 +437,12 @@ int ipacc_init(struct ipacc_ctx *ctx)
 	/* 5. Create LKL netdevs (creates poll threads, stores nd_id in ctx) */
 	if (!ipacc_netdev_create(ctx, ctx->lan_netio, NETIO_ROLE_LAN)) {
 		ipacc_log(LOG_ERR, "Failed to create LAN netdev");
-		goto err_rate_ctl;
+		goto err_pacing;
 	}
 
 	if (!ipacc_netdev_create(ctx, ctx->wan_netio, NETIO_ROLE_WAN)) {
 		ipacc_log(LOG_ERR, "Failed to create WAN netdev");
-		goto err_rate_ctl;
+		goto err_pacing;
 	}
 
 	/* 6. Register TCP hooks on both netdevs (skip in forward-only mode) */
@@ -491,8 +491,8 @@ int ipacc_init(struct ipacc_ctx *ctx)
 
 err_proxy:
 	lkl_proxy_shutdown(ctx);
-err_rate_ctl:
-	rate_ctl_destroy(&ctx->rate_ctl);
+err_pacing:
+	pacing_destroy(&ctx->pacing);
 err_lkl:
 	lkl_sys_halt();
 err_wan_netio:
@@ -508,8 +508,8 @@ err_none:
 void ipacc_run(struct ipacc_ctx *ctx)
 {
 	/*
-	 * Main event loop: only proxy I/O.  WAN rate control runs in
-	 * its own lock-free drain thread (started by rate_ctl_init),
+	 * Main event loop: only proxy I/O.  WAN pacing runs in
+	 * its own lock-free drain thread (started by pacing_init),
 	 * so the main loop is never blocked by downstream qdisc EAGAIN.
 	 */
 	while (ctx->sig.running) {
@@ -555,9 +555,9 @@ void ipacc_shutdown(struct ipacc_ctx *ctx)
 	/* 4. Halt LKL kernel (triggers poll thread exit + netdev cleanup) */
 	lkl_sys_halt();
 
-	/* 5. Destroy rate control (free queue entries + lock) */
-	if (ctx->cfg.rate.enabled)
-		rate_ctl_destroy(&ctx->rate_ctl);
+	/* 5. Destroy pacer (drain queues + free memory) */
+	if (ctx->cfg.pacing.enabled)
+		pacing_destroy(&ctx->pacing);
 
 	/* 6. Destroy netio backends (poll threads already exited) */
 	ipacc_netio_destroy(ctx->wan_netio);

@@ -39,19 +39,18 @@ void ipacc_stats_dump(struct ipacc_ctx *ctx)
 	ipacc_log(LOG_INFO, "Bytes NON-TCP: LAN->WAN: %llu  WAN->LAN: %llu",
 		  (unsigned long long)ctx->stats.bytes_non_tcp_lan2wan,
 		  (unsigned long long)ctx->stats.bytes_non_tcp_wan2lan);
-	if (ctx->cfg.rate.enabled) {
-		ipacc_log(LOG_INFO, "WAN Rate Control:");
+	if (ctx->cfg.pacing.enabled) {
+		ipacc_log(LOG_INFO, "WAN Pacing:");
 		ipacc_log(LOG_INFO, "  Sent:    Pkts: %llu  Bytes: %llu",
-			  (unsigned long long)ctx->rate_ctl.stats.pkts_sent_total,
-			  (unsigned long long)ctx->rate_ctl.stats.bytes_sent_total);
+			  (unsigned long long)ctx->pacing.stats.pkts_sent_total,
+			  (unsigned long long)ctx->pacing.stats.bytes_sent_total);
 		ipacc_log(LOG_INFO, "  Dropped: Pkts: %llu  Bytes: %llu",
-			  (unsigned long long)ctx->rate_ctl.stats.pkts_dropped,
-			  (unsigned long long)ctx->rate_ctl.stats.bytes_dropped);
+			  (unsigned long long)ctx->pacing.stats.pkts_dropped,
+			  (unsigned long long)ctx->pacing.stats.bytes_dropped);
 		ipacc_log(LOG_INFO, "  Max Q Depth: %llu",
-			  (unsigned long long)ctx->rate_ctl.stats.bytes_queued_max);
-		ipacc_log(LOG_INFO, "  TCP Priority: %s (min non-TCP: %d%%)",
-			  ctx->rate_ctl.tcp_priority ? "ON" : "OFF",
-			  (int)(ctx->rate_ctl.min_non_tcp_ratio * 100));
+			  (unsigned long long)ctx->pacing.stats.bytes_queued_max);
+		ipacc_log(LOG_INFO, "  Max non-TCP share: %d%%",
+			  ctx->pacing.max_non_tcp_pct);
 	}
 	ipacc_log(LOG_INFO, "SCPS-TP: negotiated: %llu  fallback: %llu",
 		  (unsigned long long)ctx->stats.scps_tp_negotiated,

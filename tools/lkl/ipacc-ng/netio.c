@@ -13,7 +13,7 @@
 #include "classify.h"
 #include "session.h"
 #include "ipmac.h"
-#include "rate_ctl.h"
+#include "pacing.h"
 #include "log.h"
 
 /* Backend ops - defined in netio_netmap.c and netio_rawsock.c */
@@ -66,7 +66,7 @@ static uint8_t *iov_to_flat(struct iovec *iov, int cnt, int *frame_len,
  *
  * Classify the frame, copy session MAC/VLAN data while the registry lock
  * is held (avoiding TOCTOU with session_timeout_scan), rewrite the Ethernet
- * header, then send via rate control (WAN) or direct TX (LAN).
+ * header, then send via pacing (WAN) or direct TX (LAN).
  */
 static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 {
@@ -90,10 +90,9 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 
 	if (info.pkt_type != PKT_TCP) {
 		if (adp->role == NETIO_ROLE_WAN) {
-			if (adp->ctx->cfg.rate.enabled)
-				rate_ctl_enqueue(&adp->ctx->rate_ctl, frame, frame_len,
-						 RATE_CTL_CLASS_NON_TCP,
-						 adp->ctx->wan_netio);
+			if (adp->ctx->cfg.pacing.enabled)
+				pacing_enqueue(&adp->ctx->pacing, frame, frame_len,
+						 PACING_CLASS_NON_TCP);
 			else {
 				int rc = ipacc_netio_tx(adp->ctx->wan_netio,
 						 frame, frame_len);
@@ -162,14 +161,13 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 		memcpy(frame + 6, smac, 6);
 	}
 
-	/* Send: WAN side goes through rate control; LAN side direct TX */
+	/* Send: WAN side goes through pacing; LAN side direct TX */
 	if (adp->role == NETIO_ROLE_WAN) {
-		if (adp->ctx->cfg.rate.enabled) {
+		if (adp->ctx->cfg.pacing.enabled) {
 			/*
-			 * rate_ctl_enqueue takes ownership of the
-			 * frame: it either sends it directly (fast
-			 * path), enqueues it for the drain thread, or
-			 * deliberately drops it (RED / queue full).
+			 * pacing_enqueue takes ownership of the
+			 * frame: it enqueues it for the drain thread
+			 * or drops it on queue full.
 			 * In all cases return NETDEV_TX_OK so LKL
 			 * frees the skb and keeps the TX queue alive.
 			 * Returning -1 on a deliberate drop permanently
@@ -177,10 +175,9 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 			 * virtio_process_queue which breaks but never
 			 * calls virtio_req_complete on error.
 			 */
-			(void)rate_ctl_enqueue(&adp->ctx->rate_ctl,
+			(void)pacing_enqueue(&adp->ctx->pacing,
 					       frame, frame_len,
-					       RATE_CTL_CLASS_TCP,
-					       adp->ctx->wan_netio);
+					       PACING_CLASS_TCP);
 		} else {
 			int rc = ipacc_netio_tx(adp->ctx->wan_netio,
 					 frame, frame_len);
@@ -290,11 +287,10 @@ static int adapter_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 	 * ARP also falls through here; interfaces are IFF_NOARP
 	 * so the kernel does not need neighbour resolution. */
 	if (adp->role == NETIO_ROLE_LAN) {
-		/* LAN -> WAN: pass through rate control if enabled */
-		if (adp->ctx->cfg.rate.enabled) {
-			int rc = rate_ctl_enqueue(&adp->ctx->rate_ctl, pkt, pkt_len,
-						  RATE_CTL_CLASS_NON_TCP,
-						  adp->ctx->wan_netio);
+		/* LAN -> WAN: pass through pacing if enabled */
+		if (adp->ctx->cfg.pacing.enabled) {
+			int rc = pacing_enqueue(&adp->ctx->pacing, pkt, pkt_len,
+						  PACING_CLASS_NON_TCP);
 			if (rc == 0)
 				adp->ctx->stats.bytes_non_tcp_lan2wan += pkt_len;
 		} else {

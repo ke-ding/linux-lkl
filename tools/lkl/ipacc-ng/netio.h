@@ -60,7 +60,7 @@ static inline int ipacc_netio_tx(struct ipacc_netio *nio, const void *pkt,
 	return ret;
 }
 
-/* Adapter layer: creates LKL netdev wrapping ipacc_netio with classify/rate_ctl */
+/* Adapter layer: creates LKL netdev wrapping ipacc_netio with classify/pacing */
 struct lkl_netdev *ipacc_netdev_create(struct ipacc_ctx *ctx,
 				       struct ipacc_netio *nio, int role);
 

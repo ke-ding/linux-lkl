@@ -3,7 +3,7 @@
 
 #include <stdint.h>
 #include <lkl_autoconf.h>
-#include "rate_ctl.h"
+#include "pacing.h"
 
 struct ipacc_cfg_log {
 	int   level;
@@ -35,7 +35,7 @@ struct ipacc_cfg {
 	struct ipacc_cfg_log	log;
 	struct ipacc_cfg_net	net;
 	struct ipacc_cfg_tcp	tcp;
-	struct rate_ctl_cfg	rate;
+	struct pacing_cfg	pacing;
 	uint64_t		lkl_memory_mb;
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	int			test_mode;
