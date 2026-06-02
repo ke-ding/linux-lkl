@@ -36,7 +36,6 @@ enum {
 	OPT_LKL_MEMORY,
 	OPT_SCPS_TP,
 	OPT_PACING_BURST,
-	OPT_PACING_INTERVAL,
 	OPT_QUEUE_FACTOR,
 	OPT_MAX_NON_TCP_PCT,
 	OPT_DISABLE_PACING,
@@ -66,7 +65,6 @@ static struct option long_options[] = {
 	{"lkl-memory",        required_argument, 0, OPT_LKL_MEMORY},
 	{"scps-tp",           required_argument, 0, OPT_SCPS_TP},
 	{"pacing-burst",     required_argument, 0, OPT_PACING_BURST},
-	{"pacing-interval",  required_argument, 0, OPT_PACING_INTERVAL},
 	{"queue-factor",     required_argument, 0, OPT_QUEUE_FACTOR},
 	{"max-non-tcp-pct",  required_argument, 0, OPT_MAX_NON_TCP_PCT},
 	{"disable-pacing",   no_argument,       0, OPT_DISABLE_PACING},
@@ -183,7 +181,6 @@ static void set_defaults(struct ipacc_cfg *cfg)
 	/* Pacing defaults — enabled by default, use --disable-pacing to turn off */
 	cfg->pacing.enabled = 1;
 	cfg->pacing.pacing_burst = 0;		/* 0 = auto (derived from BW) */
-	cfg->pacing.pacing_interval_us = 0;	/* 0 = auto (1000us) */
 	cfg->pacing.queue_factor = 0;		/* 0 = auto (8x) */
 	cfg->pacing.max_non_tcp_pct = 10;	/* 10% max non-TCP share */
 
@@ -314,8 +311,6 @@ int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path)
 			cfg->tcp.scps_tp = atoi(value);
 		} else if (!strcmp(key, "pacing_burst")) {
 			cfg->pacing.pacing_burst = atoi(value);
-		} else if (!strcmp(key, "pacing_interval")) {
-			cfg->pacing.pacing_interval_us = atoi(value);
 		} else if (!strcmp(key, "queue_factor")) {
 			cfg->pacing.queue_factor = atoi(value);
 		} else if (!strcmp(key, "disable_pacing")) {
@@ -372,8 +367,6 @@ static void print_usage(const char *prog)
 	       "  --scps-tp <0|1>          SCPS-TP Option 20"
 	       "  --pacing-burst <bytes>   Max bytes per pacing tick"
 	       " (default: auto)\n"
-	       "  --pacing-interval <us>    Idle poll interval in us"
-	       " (default: auto=1000)\n"
 	       "  --queue-factor <n>        TCP queue multiplier"
 	       " (default: auto=8)\n"
 	       "  --max-non-tcp-pct <pct>   Max non-TCP bandwidth share"
@@ -512,9 +505,6 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 			break;
 		case OPT_PACING_BURST:
 			cfg->pacing.pacing_burst = atoi(optarg);
-			break;
-		case OPT_PACING_INTERVAL:
-			cfg->pacing.pacing_interval_us = atoi(optarg);
 			break;
 		case OPT_QUEUE_FACTOR:
 			cfg->pacing.queue_factor = atoi(optarg);

@@ -46,8 +46,9 @@ struct pacing {
 
 	/* Pacing parameters */
 	uint64_t	 bw_bytes;		/* WAN bandwidth bytes/sec */
+	uint64_t	 credit;		/* credit accumulator (bytes) */
+	uint64_t	 last_tick_ns;		/* CLOCK_MONOTONIC ns of last tick */
 	_Atomic int	 pacing_burst;		/* max bytes per tick */
-	_Atomic int	 pacing_interval_us;	/* idle poll interval */
 
 	int		 max_non_tcp_pct;
 
@@ -64,7 +65,6 @@ struct pacing_cfg {
 	uint64_t	wan_bandwidth_bps;	/* WAN bandwidth (bps) */
 	int		wan_rtt_ms;		/* WAN RTT (ms) */
 	int		pacing_burst;		/* max bytes per tick, 0 = auto */
-	int		pacing_interval_us;	/* idle poll interval (us), 0 = auto */
 	int		queue_factor;		/* TCP queue multiplier, 0 = auto */
 	int		max_non_tcp_pct;	/* non-TCP bandwidth cap (%), default 10 */
 };

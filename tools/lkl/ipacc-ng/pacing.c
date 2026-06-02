@@ -143,19 +143,19 @@ static void stats_tx(struct pacing *p, int len, int class)
 /* ------------------------------------------------------------------ */
 
 /*
- * Three-round scheduling:
+ * Credit-accumulation drain loop.
  *
- *   Round 1: Drain TCP, reserving space for non-TCP only when both
- *            classes have queued data.
- *   Round 2: Drain non-TCP.  If TCP was emptied in Round 1, non-TCP
- *            gets the remaining pacing_burst budget (full bandwidth).
- *            If TCP still has data, non-TCP is capped at its
- *            configured max_non_tcp_pct share.
- *   Round 3: Reclaim — if non-TCP didn't use its full reservation,
- *            TCP takes the remainder.
+ * Each tick:
+ *   1. Earn credit:  credit += elapsed_ns * bw_bytes / 1e9
+ *   2. Clamp credit: credit = min(credit, pacing_burst)
+ *   3. Consume credit via three-round scheduling
+ *   4. If no data was sent, sleep for MTU/bw_bytes (dynamic, clamped)
  *
- * Rate enforcement: nanosleep(batch_bytes / BW_bytes) after each
- * tick so the average egress rate matches the WAN bandwidth.
+ * The wall-clock-based credit model provides:
+ *   - Automatic quota carry-over (credit persists across ticks)
+ *   - Self-correcting drift (elapsed_ns from CLOCK_MONOTONIC absorbs all
+ *     nanosleep errors)
+ *   - Dynamic idle interval (no fixed pacing_interval_us parameter)
  */
 static void pacing_drain(struct pacing *p)
 {
@@ -163,112 +163,132 @@ static void pacing_drain(struct pacing *p)
 	int len;
 	uint64_t batch = 0;
 	uint64_t non_tcp_batch = 0;
-	int burst;
+	uint64_t now_ns;
+	uint64_t elapsed_ns;
+	struct timespec now_ts;
+	uint64_t burst;
 
-	burst = atomic_load_explicit(&p->pacing_burst, memory_order_relaxed);
-	if (burst <= 0)
+	/* --- Step 1: Earn credit from wall-clock time --- */
+	clock_gettime(CLOCK_MONOTONIC, &now_ts);
+	now_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL +
+		 (uint64_t)now_ts.tv_nsec;
+
+	if (p->last_tick_ns > 0) {
+		elapsed_ns = now_ns - p->last_tick_ns;
+
+		/*
+		 * Guard against clock jump (shouldn't happen with
+		 * CLOCK_MONOTONIC but be defensive).  Cap elapsed at
+		 * 1 second — beyond that the clock source is suspect.
+		 */
+		if (elapsed_ns > 1000000000ULL)
+			elapsed_ns = 1000000000ULL;
+
+		p->credit += elapsed_ns * p->bw_bytes / 1000000000ULL;
+	}
+	p->last_tick_ns = now_ns;
+
+	/* --- Step 2: Clamp credit to downstream buffer capacity --- */
+	burst = (uint64_t)atomic_load_explicit(&p->pacing_burst,
+					       memory_order_relaxed);
+	if (burst == 0)
 		burst = 1500;	/* safety: at least 1 MTU */
 
-	/*
-	 * Snapshot queue state.  The drain thread is the sole consumer,
-	 * so these stay accurate throughout the tick.
-	 */
+	if (p->credit > burst)
+		p->credit = burst;
+
+	/* --- Step 3: Three-round scheduling --- */
+
+	/* Snapshot queue state */
 	int has_tcp     = !tcp_empty(p);
 	int has_non_tcp = !non_tcp_empty(p);
 
-	/*
-	 * Reservation: only when both classes actively compete for
-	 * bandwidth.  When only one class has data, it gets the full
-	 * pacing_burst — no bandwidth is wasted.
-	 */
+	/* Reservation: only when both classes compete */
 	int non_tcp_reserve = (has_tcp && has_non_tcp)
-		? (int)((uint64_t)burst * (uint64_t)p->max_non_tcp_pct / 100ULL)
+		? (int)(burst * (uint64_t)p->max_non_tcp_pct / 100ULL)
 		: 0;
 
-	/*
-	 * Round 1: Drain TCP, leaving reservation if non-TCP present.
-	 */
+	/* R1: TCP first, within (credit - reservation) */
 	{
-		uint64_t limit;
+		uint64_t limit = p->credit;
 
-		limit = (uint64_t)burst;
-		if (has_tcp && has_non_tcp)
+		if (has_tcp && has_non_tcp && (uint64_t)non_tcp_reserve < limit)
 			limit -= (uint64_t)non_tcp_reserve;
 
 		while (tcp_peek(p, &data, &len) &&
+		       p->credit >= (uint64_t)len &&
 		       batch + (uint64_t)len <= limit) {
 			if (ipacc_netio_tx(p->wan_nio, data, len) <= 0)
-				break;		/* EAGAIN — retry next tick */
+				break;
 			tcp_consume(p, len);
 			stats_tx(p, len, PACING_CLASS_TCP);
-			batch += len;
+			p->credit -= (uint64_t)len;
+			batch     += len;
 		}
 	}
 
-	/*
-	 * Round 2: Non-TCP.
-	 *
-	 * Dynamic cap: if TCP was drained in Round 1, non-TCP gets the
-	 * remaining budget (no waste).  If TCP still has data, non-TCP
-	 * is capped at its configured share.
-	 */
+	/* R2: Non-TCP */
 	{
 		int tcp_still_has = !tcp_empty(p);
-		uint64_t non_tcp_cap = tcp_still_has
-			? (uint64_t)non_tcp_reserve
-			: (uint64_t)burst - batch;
+		uint64_t non_tcp_cap;
+
+		if (tcp_still_has)
+			non_tcp_cap = (uint64_t)non_tcp_reserve;
+		else
+			non_tcp_cap = p->credit;
 
 		while (non_tcp_peek(p, &data, &len) &&
-		       batch + (uint64_t)len <= (uint64_t)burst &&
+		       p->credit >= (uint64_t)len &&
+		       batch + (uint64_t)len <= burst &&
 		       non_tcp_batch + (uint64_t)len <= non_tcp_cap) {
 			if (ipacc_netio_tx(p->wan_nio, data, len) <= 0)
 				break;
 			non_tcp_consume(p, len);
 			stats_tx(p, len, PACING_CLASS_NON_TCP);
-			batch += len;
+			p->credit     -= (uint64_t)len;
+			batch         += len;
 			non_tcp_batch += len;
 		}
 	}
 
-	/*
-	 * Round 3: Reclaim.  If non-TCP didn't use its full
-	 * reservation, TCP can take the remainder.
-	 */
+	/* R3: TCP reclaim — unused non-TCP reservation */
 	while (tcp_peek(p, &data, &len) &&
-	       batch + (uint64_t)len <= (uint64_t)burst) {
+	       p->credit >= (uint64_t)len &&
+	       batch + (uint64_t)len <= burst) {
 		if (ipacc_netio_tx(p->wan_nio, data, len) <= 0)
 			break;
 		tcp_consume(p, len);
 		stats_tx(p, len, PACING_CLASS_TCP);
-		batch += len;
+		p->credit -= (uint64_t)len;
+		batch     += len;
 	}
 
-	/* Rate enforcement: sleep for the serialisation time of the batch */
-	if (batch > 0) {
-		uint64_t ns = batch * 1000000000ULL / p->bw_bytes;
+	/* --- Step 4: Dynamic idle sleep --- */
+	if (batch == 0) {
+		/*
+		 * Sleep just long enough to earn 1 MTU worth of credit.
+		 * floor = 1ms  (nanosleep precision limit)
+		 * ceil  = 100ms (prevent unbounded sleep at extreme low bw)
+		 */
+		uint64_t mtu_ns;
 
-		if (ns > 0) {
-			struct timespec ts = {
-				.tv_sec  = (time_t)(ns / 1000000000ULL),
-				.tv_nsec = (long)(ns % 1000000000ULL)
-			};
+		if (p->bw_bytes > 0)
+			mtu_ns = 1500ULL * 1000000000ULL / p->bw_bytes;
+		else
+			mtu_ns = 1000000ULL;	/* safety: 1ms */
 
-			while (nanosleep(&ts, &ts) == -1 && errno == EINTR)
-				;	/* EINTR: resume with remaining time */
-		}
-	} else {
-		int ival = atomic_load_explicit(&p->pacing_interval_us,
-						memory_order_relaxed);
+		if (mtu_ns < 1000000ULL)
+			mtu_ns = 1000000ULL;	/* 1ms floor */
+		if (mtu_ns > 100000000ULL)
+			mtu_ns = 100000000ULL;	/* 100ms ceil */
 
-		if (ival > 0) {
-			struct timespec ts = {
-				.tv_sec  = 0,
-				.tv_nsec = (long)((uint64_t)ival * 1000ULL)
-			};
+		struct timespec ts = {
+			.tv_sec  = (time_t)(mtu_ns / 1000000000ULL),
+			.tv_nsec = (long)(mtu_ns % 1000000000ULL)
+		};
 
-			while (nanosleep(&ts, &ts) == -1 && errno == EINTR)
-				; /* EINTR: resume with remaining time */
-		}
+		while (nanosleep(&ts, &ts) == -1 && errno == EINTR)
+			;
 	}
 }
 
@@ -295,10 +315,6 @@ static void resolve_defaults(struct pacing_cfg *cfg)
 {
 	if (cfg->pacing_burst <= 0)
 		cfg->pacing_burst = 100000;	/* 100 KB */
-	if (cfg->pacing_interval_us <= 0)
-		cfg->pacing_interval_us = 1000;	/* 1 ms */
-	else if (cfg->pacing_interval_us > 999999)
-		cfg->pacing_interval_us = 999999;
 	if (cfg->queue_factor <= 0)
 		cfg->queue_factor = 8;
 	if (cfg->max_non_tcp_pct <= 0 || cfg->max_non_tcp_pct > 100)
@@ -328,13 +344,14 @@ int pacing_init(struct pacing *p, const struct pacing_cfg *cfg,
 	resolve_defaults(&resolved);
 
 	p->bw_bytes = resolved.wan_bandwidth_bps / 8;
+	p->credit       = 0;
+	p->last_tick_ns = 0;
 	if (p->bw_bytes == 0) {
 		ipacc_log(LOG_ERR, "pacing: wan_bandwidth_bps too small");
 		return -1;
 	}
 
 	atomic_store(&p->pacing_burst, resolved.pacing_burst);
-	atomic_store(&p->pacing_interval_us, resolved.pacing_interval_us);
 	p->max_non_tcp_pct = resolved.max_non_tcp_pct;
 
 	/*
@@ -407,12 +424,11 @@ int pacing_init(struct pacing *p, const struct pacing_cfg *cfg,
 
 	ipacc_log(LOG_INFO,
 		  "pacing: enabled bw=%llubps rtt=%dms "
-		  "burst=%dB interval=%dus tcp_q=%d non_tcp_q=%d "
-		  "max_non_tcp=%d%%",
+		  "burst=%dB tcp_q=%d non_tcp_q=%d "
+		  "max_non_tcp=%d%% v2 credit-model",
 		  (unsigned long long)resolved.wan_bandwidth_bps,
 		  resolved.wan_rtt_ms,
 		  resolved.pacing_burst,
-		  resolved.pacing_interval_us,
 		  p->tcp_capacity, p->non_tcp_capacity,
 		  p->max_non_tcp_pct);
 
