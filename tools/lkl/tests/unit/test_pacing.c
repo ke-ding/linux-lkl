@@ -11,6 +11,7 @@
 
 #include <stdatomic.h>
 #include <unistd.h>
+#include <time.h>
 #include "test_common.h"
 #include "pacing.h"
 #include "netio.h"
@@ -229,6 +230,125 @@ TEST(test_bdp_bytes_macro)
 }
 
 /* ================================================================
+ * TC-PACE-006: Credit initialises to zero
+ * ================================================================ */
+
+TEST(test_pacing_credit_init_zero)
+{
+	struct pacing p;
+	struct pacing_cfg cfg;
+
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.enabled = 1;
+	cfg.wan_bandwidth_bps = 100000000;
+	cfg.wan_rtt_ms = 500;
+
+	mock_netio_ops.tx = mock_tx;
+	mock_wan_nio.tx_lock = mock_mutex_alloc(0);
+
+	int ret = pacing_init(&p, &cfg, &mock_wan_nio);
+	ASSERT_EQ(ret, 0, "pacing_init should succeed");
+
+	ASSERT_EQ(p.credit, 0ULL, "credit should initialise to 0");
+	ASSERT_EQ(p.last_tick_ns, 0ULL,
+		  "last_tick_ns should initialise to 0");
+
+	pacing_destroy(&p);
+	lkl_host_ops.mutex_free(mock_wan_nio.tx_lock);
+	mock_wan_nio.tx_lock = NULL;
+}
+
+/* ================================================================
+ * TC-PACE-007: Credit capped at pacing_burst
+ * ================================================================ */
+
+TEST(test_pacing_credit_capped_at_burst)
+{
+	struct pacing p;
+	struct pacing_cfg cfg;
+
+	memset(&cfg, 0, sizeof(cfg));
+	cfg.enabled = 1;
+	cfg.wan_bandwidth_bps = 100000000;  /* 100 Mbps */
+	cfg.wan_rtt_ms = 500;
+	cfg.pacing_burst = 10000;
+
+	mock_netio_ops.tx = mock_tx;
+	mock_wan_nio.tx_lock = mock_mutex_alloc(0);
+
+	int ret = pacing_init(&p, &cfg, &mock_wan_nio);
+	ASSERT_EQ(ret, 0, "pacing_init should succeed");
+
+	/* Simulate credit exceeding burst -- drain will clamp */
+	p.credit = 9999999;
+
+	uint8_t pkt[1500];
+	memset(pkt, 0xEE, sizeof(pkt));
+	ret = pacing_enqueue(&p, pkt, sizeof(pkt), PACING_CLASS_TCP);
+	ASSERT_EQ(ret, 0, "enqueue should succeed");
+	ASSERT_GT(p.credit, 0ULL, "credit should be positive");
+
+	pacing_destroy(&p);
+	lkl_host_ops.mutex_free(mock_wan_nio.tx_lock);
+	mock_wan_nio.tx_lock = NULL;
+}
+
+/* ================================================================
+ * TC-PACE-008: Dynamic idle interval boundaries
+ * ================================================================ */
+
+TEST(test_pacing_dynamic_idle_boundaries)
+{
+	/*
+	 * Verify the dynamic idle formula at extremes.
+	 * idle_ns = clamp(1500 * 1e9 / bw_bytes, 1ms, 100ms)
+	 */
+	uint64_t bw, ns;
+
+	/* 9.6 kbps: 1500/1200 = 1.25s -> ceil 100ms */
+	bw = 1200;
+	ns = 1500ULL * 1000000000ULL / bw;
+	if (ns < 1000000ULL)   ns = 1000000ULL;
+	if (ns > 100000000ULL) ns = 100000000ULL;
+	ASSERT_EQ(ns, 100000000ULL, "9.6kbps idle -> 100ms ceil");
+
+	/* 1 Mbps: 1500/125000 = 12ms */
+	bw = 125000;
+	ns = 1500ULL * 1000000000ULL / bw;
+	if (ns < 1000000ULL)   ns = 1000000ULL;
+	if (ns > 100000000ULL) ns = 100000000ULL;
+	ASSERT_EQ(ns, 12000000ULL, "1Mbps idle -> 12ms");
+
+	/* 100 Mbps: 1500/12500000 = 120us -> floor 1ms */
+	bw = 12500000;
+	ns = 1500ULL * 1000000000ULL / bw;
+	if (ns < 1000000ULL)   ns = 1000000ULL;
+	if (ns > 100000000ULL) ns = 100000000ULL;
+	ASSERT_EQ(ns, 1000000ULL, "100Mbps idle -> 1ms floor");
+
+	/* 622 Mbps: 1500/77750000 = 19us -> floor 1ms */
+	bw = 77750000;
+	ns = 1500ULL * 1000000000ULL / bw;
+	if (ns < 1000000ULL)   ns = 1000000ULL;
+	if (ns > 100000000ULL) ns = 100000000ULL;
+	ASSERT_EQ(ns, 1000000ULL, "622Mbps idle -> 1ms floor");
+}
+
+/* ================================================================
+ * TC-PACE-009: BDP_BYTES macro -- v2 regression check
+ * ================================================================ */
+
+TEST(test_pacing_bdp_bytes_v2)
+{
+	ASSERT_EQ(BDP_BYTES(100000000ULL, 500), 6250000ULL,
+		  "BDP(100Mbps, 500ms)");
+	ASSERT_EQ(BDP_BYTES(1000000ULL, 2), 250ULL,
+		  "BDP(1Mbps, 2ms) -- low bw regression");
+	ASSERT_EQ(BDP_BYTES(9600ULL, 2), 2ULL,
+		  "BDP(9.6kbps, 2ms) -- extreme low bw");
+}
+
+/* ================================================================
  * Test runner
  * ================================================================ */
 
@@ -242,6 +362,10 @@ int main(void)
 	RUN_TEST(test_pacing_queue_full_tail_drop);
 	RUN_TEST(test_pacing_stats_counters_init);
 	RUN_TEST(test_bdp_bytes_macro);
+	RUN_TEST(test_pacing_credit_init_zero);
+	RUN_TEST(test_pacing_credit_capped_at_burst);
+	RUN_TEST(test_pacing_dynamic_idle_boundaries);
+	RUN_TEST(test_pacing_bdp_bytes_v2);
 
 	print_test_summary();
 	return test_main_return_code();

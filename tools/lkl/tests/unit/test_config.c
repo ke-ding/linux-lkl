@@ -76,8 +76,6 @@ TEST(test_config_defaults_pacing)
 	ASSERT_EQ(cfg.pacing.enabled, 1, "default pacing should be enabled");
 	ASSERT_EQ(cfg.pacing.pacing_burst, 0,
 		  "default pacing_burst should be 0 (auto)");
-	ASSERT_EQ(cfg.pacing.pacing_interval_us, 0,
-		  "default pacing_interval_us should be 0 (auto)");
 	ASSERT_EQ(cfg.pacing.queue_factor, 0,
 		  "default queue_factor should be 0 (auto)");
 	ASSERT_EQ(cfg.pacing.max_non_tcp_pct, 10,
@@ -111,7 +109,6 @@ TEST(test_config_full_command_line_parsing)
 		"--lkl-memory", "128",
 		"--scps-tp", "0",
 		"--pacing-burst", "100000",
-		"--pacing-interval", "2000",
 		"--queue-factor", "4",
 		"--max-non-tcp-pct", "20",
 		"--disable-pacing",
