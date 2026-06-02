@@ -1,16 +1,18 @@
 #!/usr/bin/env python3
 """
-pacing_bench.py — standalone pacing performance benchmark.
+pacing_bench.py — standalone pacing shaping effectiveness benchmark.
 
 Architecture:
   client_ns (iperf3 -c)
-     ↕ veth
-  gw (--forward-only (pacing on by default))   ← single ipacc-ng instance
-     ↕ veth + tc netem (minimal RTT)
+     ↕ LAN veth (no tc)
+  gw (--forward-only, pacing on)              ← single ipacc-ng instance
+     ↕ WAN veth (bidirectional tc police + netem delay)
   server_ns (iperf3 -s)
 
-Wire-level efficiency: accounts for Eth(14) + IP(20) + TCP(20) + CRC(4)
-+ IFG(12) + Preamble(8) = 78 bytes per-frame overhead on top of TCP MSS.
+Pacing shapes traffic; tc ingress police on both WAN veth ends provides
+the bandwidth constraint and ACK-path throttling.  The benchmark compares
+paced throughput against a pure-tc-police baseline (chan_bench.py) —
+pacing should not reduce throughput.
 
 Usage:
   sudo python3 pacing_bench.py --bw 100
@@ -96,26 +98,89 @@ def setup():
              "tx", "off"], check=False)
 
 
-def setup_netem(rtt_ms):
-    """Apply symmetric tc-netem delay (rtt_ms/2 each side)."""
-    if rtt_ms <= 0:
-        return
-    one_way = f"{rtt_ms / 2}ms"
+def get_burst_kb(bw_mbps):
+	"""Return police burst in KB for a given bandwidth (Mbps)."""
+	if bw_mbps <= 0.032:       # 9.6kbps, 32kbps
+		return 8
+	elif bw_mbps <= 100:       # 64kbps ~ 100mbps
+		return 64
+	else:                      # 155mbps, 622mbps
+		return 512
+
+
+BASELINE_DIR = REPO_ROOT / "tools" / "lkl" / "tests" / "baselines"
+
+
+def load_baseline(bw_mbps):
+	"""Load baseline JSON for a given bandwidth.  Returns None if missing."""
+	# Round to match filename convention: baseline_100mbps.json, baseline_0.0096mbps.json
+	bw_str = f"{bw_mbps:.4f}".rstrip('0').rstrip('.')
+	path = BASELINE_DIR / f"baseline_{bw_str}mbps.json"
+	if not path.exists():
+		return None
+	try:
+		with open(path) as f:
+			return json.load(f)
+	except (json.JSONDecodeError, OSError):
+		return None
+
+
+def setup_wan(rtt_ms, bw_mbps):
+    """Apply bidirectional tc police + netem delay on WAN veth pair.
+
+    WAN veth: rtb-w0 (host) <-> rtb-w0-peer (server_ns)
+    - rtb-w0:       ingress police constrains server->client (ACK) direction
+    - rtb-w0-peer:  ingress police constrains client->server (data) direction
+    - Both ends:    egress netem for propagation delay (one_way = rtt/2)
+    """
+    burst_kb = get_burst_kb(bw_mbps)
+    burst_bytes = burst_kb * 1024
+    one_way_ms = rtt_ms / 2.0
+
+    # --- Disable TSO/GSO/GRO on WAN veth to prevent segment offload ---
+    for dev in [WAN_VETH, WAN_PEER]:
+        run(["ethtool", "-K", dev, "tso", "off", "gso", "off", "gro", "off"],
+            check=False)
+    run(["ip", "netns", "exec", SERVER_NS, "ethtool", "-K", WAN_PEER,
+         "tso", "off", "gso", "off", "gro", "off"], check=False)
+
+    # --- Ingress police: rtb-w0 (host side, constrains server->client) ---
+    run(["tc", "qdisc", "add", "dev", WAN_VETH, "handle", "ffff:", "ingress"])
+    run(["tc", "filter", "add", "dev", WAN_VETH, "parent", "ffff:",
+         "protocol", "ip", "prio", "1", "u32", "match", "u32", "0", "0",
+         "police", "rate", f"{bw_mbps}mbit", "burst", f"{burst_bytes}b",
+         "drop", "flowid", ":1"])
+
+    # --- Ingress police: rtb-w0-peer (server_ns, constrains client->server) ---
     run(["ip", "netns", "exec", SERVER_NS,
-         "tc", "qdisc", "replace", "dev", WAN_PEER, "root",
-         "netem", "delay", one_way])
-    run(["ip", "netns", "exec", CLIENT_NS,
-         "tc", "qdisc", "replace", "dev", LAN_PEER, "root",
-         "netem", "delay", one_way])
+         "tc", "qdisc", "add", "dev", WAN_PEER, "handle", "ffff:", "ingress"])
+    run(["ip", "netns", "exec", SERVER_NS,
+         "tc", "filter", "add", "dev", WAN_PEER, "parent", "ffff:",
+         "protocol", "ip", "prio", "1", "u32", "match", "u32", "0", "0",
+         "police", "rate", f"{bw_mbps}mbit", "burst", f"{burst_bytes}b",
+         "drop", "flowid", ":1"])
+
+    # --- Egress netem: propagation delay (one_way = rtt/2) each side ---
+    if rtt_ms > 0:
+        one_way = f"{one_way_ms}ms"
+        run(["tc", "qdisc", "replace", "dev", WAN_VETH, "root",
+             "netem", "delay", one_way])
+        run(["ip", "netns", "exec", SERVER_NS,
+             "tc", "qdisc", "replace", "dev", WAN_PEER, "root",
+             "netem", "delay", one_way])
 
 
-def teardown_netem():
-    """Remove tc qdiscs from veth peers."""
-    for ns, dev in [(CLIENT_NS, LAN_PEER), (SERVER_NS, WAN_PEER)]:
-        run(["ip", "netns", "exec", ns, "tc", "qdisc", "del",
-             "dev", dev, "root"], check=False)
-    for dev in [WAN_VETH, LAN_VETH]:
+def teardown_wan():
+    """Remove tc qdiscs (ingress + egress) from WAN veth pair."""
+    for dev in [WAN_VETH, WAN_PEER]:
+        # ingress
+        run(["tc", "qdisc", "del", "dev", dev, "ingress"], check=False)
+        # egress (netem)
         run(["tc", "qdisc", "del", "dev", dev, "root"], check=False)
+    run(["ip", "netns", "exec", SERVER_NS,
+         "tc", "qdisc", "del", "dev", WAN_PEER, "ingress"], check=False)
+    run(["ip", "netns", "exec", SERVER_NS,
+         "tc", "qdisc", "del", "dev", WAN_PEER, "root"], check=False)
 
 
 def cleanup(gw_proc=None, no_cleanup=False):
@@ -136,7 +201,7 @@ def cleanup(gw_proc=None, no_cleanup=False):
     subprocess.run(["ip", "netns", "exec", SERVER_NS,
                     "pkill", "-f", "iperf3.*-s"], check=False)
 
-    teardown_netem()
+    teardown_wan()
 
     for ns in [CLIENT_NS, SERVER_NS]:
         subprocess.run(["ip", "netns", "del", ns], check=False)
@@ -232,11 +297,13 @@ def run_benchmark(bw_mbps, rtt_ms, duration, pacing_burst, mss, frame_overhead):
     )
     time.sleep(0.5)
 
+    # Sub-Mbps links need generous timeout: TCP handshake at 9.6kbps takes ~5s
+    bw_timeout = duration + (120 if bw_mbps < 1 else 30)
     result = subprocess.run(
         ["ip", "netns", "exec", CLIENT_NS,
          "iperf3", "-c", SERVER_IP, "-p", "5201",
          "-t", str(duration), "-J"],
-        capture_output=True, text=True, timeout=duration + 15
+        capture_output=True, text=True, timeout=bw_timeout
     )
 
     try:
@@ -273,7 +340,7 @@ def run_benchmark(bw_mbps, rtt_ms, duration, pacing_burst, mss, frame_overhead):
 def run_single_test(bw_mbps, rtt_ms, duration, pacing_burst, mss, frame_overhead, no_cleanup=False):
     """Full lifecycle for a single bandwidth test."""
     setup()
-    setup_netem(rtt_ms)
+    setup_wan(rtt_ms, bw_mbps)
 
     gw_proc = None
     try:
@@ -282,6 +349,16 @@ def run_single_test(bw_mbps, rtt_ms, duration, pacing_burst, mss, frame_overhead
                                mss, frame_overhead)
     finally:
         cleanup(gw_proc, no_cleanup)
+
+    # Attach baseline comparison
+    baseline = load_baseline(bw_mbps)
+    if baseline and result.get("success") and baseline.get("avg_mbps", 0) > 0:
+        result["baseline_mbps"] = baseline["avg_mbps"]
+        result["pacing_efficiency_pct"] = round(
+            result["payload_mbps"] / baseline["avg_mbps"] * 100, 2)
+    else:
+        result["baseline_mbps"] = None
+        result["pacing_efficiency_pct"] = None
 
     return result
 
@@ -296,50 +373,62 @@ def print_result(result):
         print(f"  FAIL: {result.get('error', 'unknown')}")
         return
 
-    eff = result["wire_efficiency_pct"]
-    if eff >= 95:
+    pacing_eff = result.get("pacing_efficiency_pct")
+    baseline = result.get("baseline_mbps")
+
+    if pacing_eff is not None and pacing_eff >= 95:
         tag = "OK"
-    elif eff >= 85:
+    elif pacing_eff is not None and pacing_eff >= 90:
         tag = "OK*"
-    elif eff >= 70:
+    elif pacing_eff is not None and pacing_eff >= 80:
         tag = "LOW"
     else:
         tag = "FAIL"
 
-    print(f"  target={result['target_bw_mbps']:>8} Mbps  "
-          f"payload={result['payload_mbps']:>8.2f} Mbps  "
-          f"wire={result['wire_mbps']:>8.2f} Mbps  "
-          f"eff={eff:>6.1f}%  "
-          f"retr={result['retransmits']:>5}  [{tag}]")
+    line = (f"  target={result['target_bw_mbps']:>8} Mbps  "
+            f"payload={result['payload_mbps']:>8.2f} Mbps  "
+            f"retr={result['retransmits']:>5}")
+    if baseline is not None:
+        line += f"  baseline={baseline:>8.2f} Mbps  pacing_eff={pacing_eff:>6.1f}%"
+    else:
+        line += "  (no baseline)"
+    line += f"  [{tag}]"
+    print(line)
 
 
 def print_batch_header():
     print(f"{'Target(Mbps)':>12} {'Payload':>10} {'Wire':>10} "
-          f"{'Efficiency':>11} {'Retr':>6}  Status")
-    print("-" * 65)
+          f"{'Base(Mbps)':>10} {'PacEff%':>8} {'Retr':>6}  Status")
+    print("-" * 75)
 
 
 def print_batch_summary(results):
     """Print summary statistics for batch run."""
     ok = [r for r in results if r.get("success")]
+
     if not ok:
         print("\nAll tests failed.")
         return
 
-    effs = [r["wire_efficiency_pct"] for r in ok]
+    effs = [r["pacing_efficiency_pct"] for r in ok
+            if r.get("pacing_efficiency_pct") is not None]
+    if not effs:
+        print("\nNo baselines available for comparison.")
+        return
+
     avg_eff = sum(effs) / len(effs)
     min_eff = min(effs)
     max_eff = max(effs)
     n_ok = sum(1 for e in effs if e >= 95)
-    n_okstar = sum(1 for e in effs if 85 <= e < 95)
-    n_low = sum(1 for e in effs if 70 <= e < 85)
-    n_fail = sum(1 for e in effs if e < 70)
+    n_okstar = sum(1 for e in effs if 90 <= e < 95)
+    n_low = sum(1 for e in effs if 80 <= e < 90)
+    n_fail = sum(1 for e in effs if e < 80)
 
-    print(f"\n{'='*65}")
-    print(f"  Tests: {len(results)} run, {len(ok)} successful")
-    print(f"  Wire efficiency: avg={avg_eff:.1f}%  min={min_eff:.1f}%  max={max_eff:.1f}%")
-    print(f"  >=95%: {n_ok}   85-95%: {n_okstar}   70-85%: {n_low}   <70%: {n_fail}")
-    print(f"{'='*65}")
+    print(f"\n{'='*75}")
+    print(f"  Tests: {len(results)} run, {len(ok)} successful, {len(effs)} with baseline")
+    print(f"  Pacing efficiency (vs baseline): avg={avg_eff:.1f}%  min={min_eff:.1f}%  max={max_eff:.1f}%")
+    print(f"  >=95%: {n_ok}   90-95%: {n_okstar}   80-90%: {n_low}   <80%: {n_fail}")
+    print(f"{'='*75}")
 
 
 # ---------------------------------------------------------------------------
@@ -409,9 +498,9 @@ def main():
 
     # Human-readable output
     print(f"\nPacing Benchmark: RTT={args.rtt}ms, burst={args.pacing_burst}B, "
-          f"MSS={args.mss}, overhead={args.frame_overhead}B, "
-          f"duration={args.duration}s")
-    print(f"Topology: client_ns ←→ [gw forward-only+pacing] ←→ server_ns\n")
+          f"MSS={args.mss}, duration={args.duration}s")
+    print(f"Topology: client_ns ←→ [gw forward-only+pacing] ←→ server_ns")
+    print(f"WAN: bidirectional tc ingress police + netem delay\n")
 
     all_results = []
     if len(bw_list) > 1:
@@ -430,12 +519,16 @@ def main():
             print_result(result)
         else:
             if result.get("success"):
+                baseline_str = (f"{result['baseline_mbps']:.2f} Mbps"
+                                if result.get("baseline_mbps") else "N/A")
+                pacing_eff_str = (f"{result['pacing_efficiency_pct']:.1f}%"
+                                  if result.get("pacing_efficiency_pct") else "N/A")
                 print(f"\n{'='*60}")
-                print(f"  Target:      {result['target_bw_mbps']} Mbps")
-                print(f"  Payload TP:  {result['payload_mbps']:.2f} Mbps")
-                print(f"  Wire TP:     {result['wire_mbps']:.2f} Mbps")
-                print(f"  Wire Eff:    {result['wire_efficiency_pct']:.1f}%")
-                print(f"  Retransmits: {result['retransmits']}")
+                print(f"  Target:       {result['target_bw_mbps']} Mbps")
+                print(f"  Payload TP:   {result['payload_mbps']:.2f} Mbps")
+                print(f"  Baseline TP:  {baseline_str}")
+                print(f"  Pacing Eff:   {pacing_eff_str}")
+                print(f"  Retransmits:  {result['retransmits']}")
                 print(f"{'='*60}")
             else:
                 print(f"FAIL: {result.get('error')}")

@@ -49,10 +49,13 @@ def setup(bw_mbps):
         run(f"ip netns exec {ns_if.replace(' ', ' ')} ethtool -K {ns_if.split()[1]} tso off gso off gro off 2>/dev/null")
 
     # Ingress police: the only rate limiter that works on veth
-    burst_kb = bw_mbps * 125  # 125 KB per Mbps = 1/8 of rate in KB
+    # Use kbit for rate (supports fractional Mbps) and bytes for burst
+    rate_kbit = int(bw_mbps * 1000)
+    # burst = bw_mbps * 125 KB, with a floor of 8 KB (enough for a few MTU)
+    burst_bytes = max(int(bw_mbps * 125 * 1024), 8192)
     run(f"ip netns exec cb1 tc qdisc add dev cb-v1 handle ffff: ingress")
     run(f"ip netns exec cb1 tc filter add dev cb-v1 parent ffff: protocol ip prio 1 u32 "
-        f"match u32 0 0 police rate {bw_mbps}mbit burst {burst_kb}k drop flowid :1")
+        f"match u32 0 0 police rate {rate_kbit}kbit burst {burst_bytes}b drop flowid :1")
 
     # Verify
     r = run("ip netns exec cb1 tc filter show dev cb-v1 ingress")
@@ -89,7 +92,7 @@ def single_trial(bw_mbps, duration, port):
 
 def main():
     parser = argparse.ArgumentParser(description="Channel bandwidth baseline benchmark")
-    parser.add_argument("--bw", type=int, default=100, help="Target bandwidth (Mbps)")
+    parser.add_argument("--bw", type=float, default=100, help="Target bandwidth (Mbps)")
     parser.add_argument("--trials", type=int, default=3, help="Number of trials")
     parser.add_argument("--duration", type=int, default=300, help="iperf3 duration per trial (s)")
     args = parser.parse_args()
@@ -152,7 +155,8 @@ def main():
         "duration_s": args.duration,
         "individual_results": [round(r, 2) for r in results],
     }
-    outfile = RESULTS_DIR / f"baseline_{args.bw}mbps.json"
+    bw_str = f"{args.bw:.4f}".rstrip('0').rstrip('.')
+    outfile = RESULTS_DIR / f"baseline_{bw_str}mbps.json"
     json.dump(baseline, open(outfile, "w"), indent=2)
     print(f"\nBaseline saved to {outfile}")
 
