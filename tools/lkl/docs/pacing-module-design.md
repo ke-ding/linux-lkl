@@ -1,5 +1,8 @@
 # Pacing Module Design
 
+> **Current version: v2 (credit-accumulation model)** — implemented 2026-06.
+> See also: `pacing-v2-credit-model-design.md` for detailed algorithm spec.
+
 ## Overview
 
 Replace the `rate_ctl` module (RED-based rate limiting) with a pure `pacing`
@@ -84,8 +87,7 @@ pacing_enqueue(pkt, len, class):
 | `wan_bandwidth_bps` | uint64 | required | WAN bandwidth (bps) |
 | `wan_rtt_ms` | int | required | WAN RTT (ms, for BDP derivation outside pacing) |
 | `enabled` | int | 1 | 0 = disable pacing |
-| `pacing_burst` | int | 100000 | Max bytes per tick (limited by downstream switch buffer) |
-| `pacing_interval_us` | int | 1000 | Idle polling interval (µs) |
+| `pacing_burst` | int | 100000 | Max bytes per tick AND credit cap (downstream buffer capacity) |
 | `queue_factor` | int | 8 | TCP queue = max(pacing_burst × factor, BDP/4) |
 | `tcp_priority` | int | 1 | Always drain TCP first before non-TCP |
 | `max_non_tcp_pct` | int | 10 | Max non-TCP bandwidth share (%) |
@@ -145,26 +147,31 @@ This guarantees:
 - **TCP reclaim**: if non-TCP uses less than its reservation, TCP takes the remainder (Round 3)
 - Non-TCP bandwidth ≤ configured percentage of WAN bandwidth when competing with TCP
 
-## Rate Enforcement
+## Rate Enforcement (v2 Credit Model)
 
-The sleep time after each batch is the serialization delay of the batch:
+The drain thread earns *credit* based on elapsed wall-clock time
+(`CLOCK_MONOTONIC`), consumes it by sending packets, and dynamically sleeps
+when the queue is empty:
 
 ```
-sleep_ns = batch_bytes × 1e9 / BW_bytes_per_sec
+/* Each tick */
+credit += elapsed_ns × BW_bytes / 1e9    // earn from real time
+credit  = min(credit, pacing_burst)      // cap to downstream buffer
+
+/* Three-round scheduling consumes credit */
+R1: TCP first (within credit - non_tcp_reserve)
+R2: Non-TCP (dynamic cap based on TCP queue state)
+R3: TCP reclaim (unused non-TCP credit)
+
+if no data sent:
+    sleep(MTU / BW_bytes, clamped to [1ms, 100ms])
 ```
 
-This directly enforces the configured WAN bandwidth:
-
-| BW | pacing_burst | batch_bytes | sleep |
-|----|-------------|-------------|-------|
-| 9.6 kbps | 1500 B | 1500 B | 1.25 s |
-| 1 Mbps | 100 KB | 100 KB | 0.8 s |
-| 100 Mbps | 100 KB | 100 KB | 8 ms |
-| 622 Mbps | 100 KB | 100 KB | 1.29 ms |
-
-When the batch is smaller than pacing_burst (queue was not full), the sleep
-is proportionally shorter.  This is self-correcting: the average rate always
-converges to BW_bytes.
+Key properties:
+- **Quota carry-over**: unused credit persists across ticks (no waste)
+- **Self-correcting**: wall-clock base absorbs all `nanosleep()` drift
+- **Dynamic idle**: sleep adapts to bandwidth (12ms at 1Mbps, 1ms at 622Mbps)
+- **Credit cap**: `pacing_burst` is the downstream device buffer capacity
 
 ## Extreme Case Analysis
 
@@ -210,7 +217,6 @@ Small BDP → queue dominated by pacing_burst × factor.
 --wan-rtt 500           # ms (required)
 --disable-pacing        # turn off pacing (default: enabled)
 --pacing-burst 200000   # override auto 100KB
---pacing-interval 2000  # override auto 1000µs
 --queue-factor 16       # override auto 8
 --tcp-priority 0        # disable TCP priority
 --max-non-tcp-pct 20    # non-TCP max 20% (default 10)
@@ -222,7 +228,6 @@ wan_bandwidth=100
 wan_rtt=500
 disable_pacing=0
 pacing_burst=200000
-pacing_interval=2000
 queue_factor=16
 tcp_priority=1
 max_non_tcp_pct=20
