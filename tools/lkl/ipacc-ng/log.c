@@ -41,7 +41,13 @@ void _ipacc_log(int level, const char *file, int line, const char *fmt, ...)
 	if (!lock || !log_fp || level < log_level)
 		return;
 
-	now_ns = lkl_host_ops.time();
+	{
+		struct timespec ts;
+
+		clock_gettime(CLOCK_REALTIME, &ts);
+		now_ns = (uint64_t)ts.tv_sec * 1000000000ULL +
+			 (uint64_t)ts.tv_nsec;
+	}
 	now_ms = now_ns / 1000000ULL;
 	ms_frac = now_ms % 1000;
 	sec = now_ms / 1000;

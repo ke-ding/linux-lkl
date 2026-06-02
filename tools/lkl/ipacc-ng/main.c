@@ -3,6 +3,8 @@
 #include <string.h>
 #include <signal.h>
 #include <unistd.h>
+#include <time.h>
+#include <sys/time.h>
 #include <lkl.h>
 #include <lkl_host.h>
 #include "main.h"
@@ -259,6 +261,36 @@ int ipacc_init(struct ipacc_ctx *ctx)
 			ipacc_log(LOG_ERR, "lkl_start_kernel failed: %s",
 				  cmdline);
 			goto err_wan_netio;
+		}
+
+		/*
+		 * Sync host system clock and timezone into LKL so that
+		 * TCP timestamps and other kernel time sources reflect
+		 * real-world time rather than the kernel's epoch (Jan 1970).
+		 */
+		{
+			struct timespec host_ts;
+			struct __lkl__kernel_timespec lkl_ts;
+			struct timeval tv;
+			struct timezone host_tz;
+			struct lkl_timezone lkl_tz;
+
+			/* Set system clock from host CLOCK_REALTIME */
+			if (clock_gettime(CLOCK_REALTIME, &host_ts) == 0) {
+				lkl_ts.tv_sec = host_ts.tv_sec;
+				lkl_ts.tv_nsec = host_ts.tv_nsec;
+				if (lkl_sys_clock_settime(LKL_CLOCK_REALTIME,
+							  &lkl_ts) < 0)
+					ipacc_log(LOG_WARN,
+						  "failed to set LKL system clock");
+			}
+
+			/* Sync timezone so kernel timestamps use local offset */
+			if (gettimeofday(&tv, &host_tz) == 0) {
+				lkl_tz.tz_minuteswest = host_tz.tz_minuteswest;
+				lkl_tz.tz_dsttime = host_tz.tz_dsttime;
+				lkl_sys_settimeofday(NULL, &lkl_tz);
+			}
 		}
 
 		/* Apply BDP-derived sysctl tunables.  Each setting below is
