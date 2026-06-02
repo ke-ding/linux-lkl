@@ -191,8 +191,6 @@ static void pacing_drain(struct pacing *p)
 	/* --- Step 2: Clamp credit to downstream buffer capacity --- */
 	burst = (uint64_t)atomic_load_explicit(&p->pacing_burst,
 					       memory_order_relaxed);
-	if (burst == 0)
-		burst = 1500;	/* safety: at least 1 MTU */
 
 	if (p->credit > burst)
 		p->credit = burst;
@@ -273,7 +271,7 @@ static void pacing_drain(struct pacing *p)
 		uint64_t mtu_ns;
 
 		if (p->bw_bytes > 0)
-			mtu_ns = 1500ULL * 1000000000ULL / p->bw_bytes;
+			mtu_ns = (uint64_t)IPACC_MAX_FRAME * 1000000000ULL / p->bw_bytes;
 		else
 			mtu_ns = 1000000ULL;	/* safety: 1ms */
 
@@ -314,7 +312,7 @@ static void drain_thread(void *arg)
 static void resolve_defaults(struct pacing_cfg *cfg)
 {
 	if (cfg->pacing_burst <= 0)
-		cfg->pacing_burst = 100000;	/* 100 KB */
+		cfg->pacing_burst = 131072;	/* 128 KB */
 	if (cfg->queue_factor <= 0)
 		cfg->queue_factor = 8;
 	if (cfg->max_non_tcp_pct <= 0 || cfg->max_non_tcp_pct > 100)

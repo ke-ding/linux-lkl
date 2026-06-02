@@ -123,7 +123,7 @@ if (batch == 0) {
 | Parameter | Source | Default | Description |
 |-----------|--------|---------|-------------|
 | `bw_bytes` | `wan_bandwidth_bps / 8` | required | WAN bandwidth in bytes/sec |
-| `pacing_burst` | user/config | 100000 | Downstream buffer capacity (bytes). Also used as `credit_max`. |
+| `pacing_burst` | user/config | 32768 | Downstream buffer capacity (bytes, typ. 32KB). Also used as `credit_max`. |
 | `queue_factor` | user/config | 8 | TCP queue = `max(pacing_burst × factor, BDP/4)` |
 | `max_non_tcp_pct` | user/config | 10 | Non-TCP max credit share when TCP competes (%) |
 

@@ -180,7 +180,7 @@ static void set_defaults(struct ipacc_cfg *cfg)
 
 	/* Pacing defaults — enabled by default, use --disable-pacing to turn off */
 	cfg->pacing.enabled = 1;
-	cfg->pacing.pacing_burst = 0;		/* 0 = auto (derived from BW) */
+	cfg->pacing.pacing_burst = 0;		/* 0 = use default (128 KB) */
 	cfg->pacing.queue_factor = 0;		/* 0 = auto (8x) */
 	cfg->pacing.max_non_tcp_pct = 10;	/* 10% max non-TCP share */
 

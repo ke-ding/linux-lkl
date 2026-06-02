@@ -87,7 +87,7 @@ pacing_enqueue(pkt, len, class):
 | `wan_bandwidth_bps` | uint64 | required | WAN bandwidth (bps) |
 | `wan_rtt_ms` | int | required | WAN RTT (ms, for BDP derivation outside pacing) |
 | `enabled` | int | 1 | 0 = disable pacing |
-| `pacing_burst` | int | 100000 | Max bytes per tick AND credit cap (downstream buffer capacity) |
+| `pacing_burst` | int | 32768 | Max bytes per tick AND credit cap (downstream buffer capacity, typ. 32KB) |
 | `queue_factor` | int | 8 | TCP queue = max(pacing_burst × factor, BDP/4) |
 | `tcp_priority` | int | 1 | Always drain TCP first before non-TCP |
 | `max_non_tcp_pct` | int | 10 | Max non-TCP bandwidth share (%) |
@@ -194,7 +194,7 @@ Serialization delay (1.25s/MTU) dominates propagation delay (250ms one-way).
 ```
 BW_bytes = 77.75 MB/s
 BDP = 116.6 MB
-pacing_burst = 100 KB
+pacing_burst = 32 KB
 TCP queue = max(800KB, 29.2MB) = 29.2MB → 16384 pkts (max)
 
 Drain: 1.29ms sleep between 100KB batches
@@ -216,7 +216,7 @@ Small BDP → queue dominated by pacing_burst × factor.
 --wan-bandwidth 100     # Mbps (required)
 --wan-rtt 500           # ms (required)
 --disable-pacing        # turn off pacing (default: enabled)
---pacing-burst 200000   # override auto 100KB
+--pacing-burst 200000   # override auto 32KB
 --queue-factor 16       # override auto 8
 --tcp-priority 0        # disable TCP priority
 --max-non-tcp-pct 20    # non-TCP max 20% (default 10)
@@ -245,7 +245,7 @@ struct pacing_cfg {
     int      enabled;            // 1 = on (default), 0 = off
     uint64_t wan_bandwidth_bps;  // WAN bandwidth (bps)
     int      wan_rtt_ms;         // WAN RTT (ms)
-    int      pacing_burst;       // max bytes per tick, 0 = auto (100KB)
+    int      pacing_burst;       // max bytes per tick, 0 = auto (32KB)
     int      pacing_interval_us; // idle poll interval (µs), 0 = auto (1000)
     int      queue_factor;       // TCP queue multiplier, 0 = auto (8)
     int      tcp_priority;       // 1 = drain TCP first (default)
