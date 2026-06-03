@@ -52,6 +52,11 @@ struct pacing {
 
 	int		 max_non_tcp_pct;
 
+	/* Timer-based drain mechanism */
+	int		 timerfd;		/* timerfd for credit wakeup */
+	int		 datafd;		/* eventfd for enqueue notification */
+	int		 stopfd;		/* eventfd for stop signal */
+
 	/* Drain thread */
 	lkl_thread_t	 drain_tid;
 	_Atomic int	 drain_running;

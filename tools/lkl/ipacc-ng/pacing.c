@@ -4,12 +4,28 @@
 #include <time.h>
 #include <stdatomic.h>
 #include <errno.h>
+#include <sys/timerfd.h>
+#include <sys/eventfd.h>
+#include <sys/poll.h>
 #include <lkl.h>
 #include <lkl_host.h>
 #include "pacing.h"
 #include "netio.h"
 #include "main.h"
 #include "log.h"
+
+/*
+ * Timer interval: clamp(MTU / bw_bytes, PACING_TIMER_MIN_NS).
+ *
+ * PACING_TIMER_MIN_NS (500 us): prevents busy-polling when credit
+ * accumulates faster than 1 MTU per interval.  At 100 Mbps this
+ * yields ~2000 fires/sec each earning ~6 MTU of credit.
+ *
+ * No upper bound is needed — eventfd guarantees the drain thread
+ * wakes immediately when new data is enqueued, so a long timer at
+ * low bandwidth is safe (the thread cannot "miss" data).
+ */
+#define PACING_TIMER_MIN_NS	500000ULL	/* 500 us */
 
 /* ------------------------------------------------------------------ */
 /* Lock-free SPSC ring buffer (generic, parameterised by pointers)     */
@@ -149,13 +165,16 @@ static void stats_tx(struct pacing *p, int len, int class)
  *   1. Earn credit:  credit += elapsed_ns * bw_bytes / 1e9
  *   2. Clamp credit: credit = min(credit, pacing_burst)
  *   3. Consume credit via three-round scheduling
- *   4. If no data was sent, sleep for MTU/bw_bytes (dynamic, clamped)
+ *
+ * Idle wait between ticks is handled by the timerfd-based poll() loop
+ * in drain_thread() — pacing_set_timer() arms the timer for
+ * MTU/bw_bytes (clamped at 500us floor) after each drain cycle.
  *
  * The wall-clock-based credit model provides:
  *   - Automatic quota carry-over (credit persists across ticks)
  *   - Self-correcting drift (elapsed_ns from CLOCK_MONOTONIC absorbs all
- *     nanosleep errors)
- *   - Dynamic idle interval (no fixed pacing_interval_us parameter)
+ *     timer inaccuracies)
+ *   - No busy-waiting — the drain thread sleeps on poll() between events
  */
 static void pacing_drain(struct pacing *p)
 {
@@ -261,47 +280,131 @@ static void pacing_drain(struct pacing *p)
 		batch     += len;
 	}
 
-	/* --- Step 4: Dynamic idle sleep --- */
-	if (batch == 0) {
-		/*
-		 * Sleep just long enough to earn 1 MTU worth of credit.
-		 * floor = 1ms  (nanosleep precision limit)
-		 * ceil  = 100ms (prevent unbounded sleep at extreme low bw)
-		 */
-		uint64_t mtu_ns;
+	/*
+	 * Step 4 removed: idle sleep is now handled by the
+	 * timerfd-based poll() loop in drain_thread().
+	 */
+}
 
-		if (p->bw_bytes > 0)
-			mtu_ns = (uint64_t)IPACC_MAX_FRAME * 1000000000ULL / p->bw_bytes;
-		else
-			mtu_ns = 1000000ULL;	/* safety: 1ms */
+/*
+ * pacing_set_timer - Arm/disarm the pacing timer for the next wakeup.
+ *
+ * Called after every drain cycle.  Decides when the drain thread should
+ * next wake up based on queue state and credit availability.
+ *
+ * When queues have data but credit is exhausted, the timer is armed for
+ * MTU/bw_bytes (clamped at PACING_TIMER_MIN_NS floor, 500us).  When
+ * queues are empty the timer is disarmed — poll() waits on datafd
+ * (enqueue notification) only.
+ *
+ * No upper bound is needed: eventfd guarantees immediate wakeup when
+ * new data is enqueued, so even a multi-second timer at 9.6 kbps is
+ * safe — the drain thread cannot miss work.
+ */
+static void pacing_set_timer(struct pacing *p)
+{
+	int has_data = !tcp_empty(p) || !non_tcp_empty(p);
+	struct itimerspec its;
 
-		if (mtu_ns < 1000000ULL)
-			mtu_ns = 1000000ULL;	/* 1ms floor */
-		if (mtu_ns > 100000000ULL)
-			mtu_ns = 100000000ULL;	/* 100ms ceil */
-
-		struct timespec ts = {
-			.tv_sec  = (time_t)(mtu_ns / 1000000000ULL),
-			.tv_nsec = (long)(mtu_ns % 1000000000ULL)
-		};
-
-		while (nanosleep(&ts, &ts) == -1 && errno == EINTR)
-			;
+	if (!has_data) {
+		/* Queue empty: disarm timer, wait on eventfd only */
+		memset(&its, 0, sizeof(its));
+		if (timerfd_settime(p->timerfd, 0, &its, NULL) < 0)
+			ipacc_log(LOG_WARN,
+				  "pacing: timerfd_settime(disarm) failed: %s",
+				  strerror(errno));
+		return;
 	}
+
+	/*
+	 * Queue has data but we exhausted our credit.  Schedule the next
+	 * wakeup when 1 MTU worth of credit accumulates.
+	 */
+	uint64_t interval_ns;
+
+	/*
+	 * bw_bytes > 0 is guaranteed by pacing_init() validation,
+	 * so division by zero is impossible here.
+	 */
+	interval_ns = (uint64_t)IPACC_MAX_FRAME * 1000000000ULL
+		    / p->bw_bytes;
+
+	if (interval_ns < PACING_TIMER_MIN_NS)
+		interval_ns = PACING_TIMER_MIN_NS;
+
+	its.it_value.tv_sec  = (time_t)(interval_ns / 1000000000ULL);
+	its.it_value.tv_nsec = (long)(interval_ns % 1000000000ULL);
+	its.it_interval.tv_sec  = 0;	/* one-shot */
+	its.it_interval.tv_nsec = 0;
+
+	if (timerfd_settime(p->timerfd, 0, &its, NULL) < 0)
+		ipacc_log(LOG_WARN,
+			  "pacing: timerfd_settime(arm) failed: %s",
+			  strerror(errno));
 }
 
 static void drain_thread(void *arg)
 {
 	struct pacing *p = arg;
+	struct pollfd pfds[3] = {
+		{ .fd = p->timerfd, .events = POLLIN },
+		{ .fd = p->datafd,  .events = POLLIN },
+		{ .fd = p->stopfd,  .events = POLLIN },
+	};
 	int running = 1;
 
 	while (running) {
+		int ret;
+
+		/* Wait for any event: credit, data, or stop */
+		do {
+			ret = poll(pfds, 3, -1);
+		} while (ret < 0 && errno == EINTR);
+
+		if (ret < 0) {
+			ipacc_log(LOG_ERR, "pacing: poll() failed: %s",
+				  strerror(errno));
+			break;
+		}
+
+		/* --- Stop signal --- */
+		if (pfds[2].revents & POLLIN) {
+			uint64_t val;
+
+			read(p->stopfd, &val, sizeof(val));
+			running = atomic_load_explicit(&p->drain_running,
+						       memory_order_acquire);
+			if (!running)
+				break;
+			/* Spurious wake — continue */
+			continue;
+		}
+
+		/* Consume timer expiry */
+		if (pfds[0].revents & POLLIN) {
+			uint64_t expirations;
+
+			read(p->timerfd, &expirations, sizeof(expirations));
+		}
+
+		/* Consume data notification */
+		if (pfds[1].revents & POLLIN) {
+			uint64_t val;
+
+			read(p->datafd, &val, sizeof(val));
+		}
+
+		/* Drain: earn credit, three-round scheduling, send */
 		pacing_drain(p);
+
+		/* Arm timer for next interval, or disarm if queue empty */
+		pacing_set_timer(p);
+
 		running = atomic_load_explicit(&p->drain_running,
 					       memory_order_acquire);
 	}
 
-	/* Final drain before exit */
+	/* Final drain before thread exit */
 	pacing_drain(p);
 }
 
@@ -410,20 +513,49 @@ int pacing_init(struct pacing *p, const struct pacing_cfg *cfg,
 
 	p->wan_nio = wan_nio;
 
+	/* Create timerfd for pacing wakeups */
+	p->timerfd = timerfd_create(CLOCK_MONOTONIC,
+				    TFD_NONBLOCK | TFD_CLOEXEC);
+	if (p->timerfd < 0) {
+		ipacc_log(LOG_ERR, "pacing: timerfd_create failed: %s",
+			  strerror(errno));
+		goto err_timerfd;
+	}
+
+	/* Create eventfd for enqueue notification */
+	p->datafd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (p->datafd < 0) {
+		ipacc_log(LOG_ERR, "pacing: eventfd(data) failed: %s",
+			  strerror(errno));
+		goto err_datafd;
+	}
+
+	/* Create eventfd for stop signal */
+	p->stopfd = eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
+	if (p->stopfd < 0) {
+		ipacc_log(LOG_ERR, "pacing: eventfd(stop) failed: %s",
+			  strerror(errno));
+		goto err_stopfd;
+	}
+
+	/* Disarm timer initially — armed on first drain cycle */
+	{
+		struct itimerspec disarm = {{0, 0}, {0, 0}};
+
+		timerfd_settime(p->timerfd, 0, &disarm, NULL);
+	}
+
 	atomic_store(&p->drain_running, 1);
 	p->drain_tid = lkl_host_ops.thread_create(drain_thread, p);
 	if (!p->drain_tid) {
-		free(p->non_tcp_queue);
-		p->non_tcp_queue = NULL;
-		free(p->tcp_queue);
-		p->tcp_queue = NULL;
-		return -1;
+		ipacc_log(LOG_ERR, "pacing: thread_create failed");
+		goto err_thread;
 	}
 
 	ipacc_log(LOG_INFO,
 		  "pacing: enabled bw=%llubps rtt=%dms "
 		  "burst=%dB tcp_q=%d non_tcp_q=%d "
-		  "max_non_tcp=%d%% v2 credit-model",
+		  "max_non_tcp=%d%% timer-based",
 		  (unsigned long long)resolved.wan_bandwidth_bps,
 		  resolved.wan_rtt_ms,
 		  resolved.pacing_burst,
@@ -431,6 +563,22 @@ int pacing_init(struct pacing *p, const struct pacing_cfg *cfg,
 		  p->max_non_tcp_pct);
 
 	return 0;
+
+err_thread:
+	close(p->stopfd);
+	p->stopfd = -1;
+err_stopfd:
+	close(p->datafd);
+	p->datafd = -1;
+err_datafd:
+	close(p->timerfd);
+	p->timerfd = -1;
+err_timerfd:
+	free(p->non_tcp_queue);
+	p->non_tcp_queue = NULL;
+	free(p->tcp_queue);
+	p->tcp_queue = NULL;
+	return -1;
 }
 
 void pacing_stop(struct pacing *p)
@@ -438,7 +586,15 @@ void pacing_stop(struct pacing *p)
 	if (!p)
 		return;
 
-	atomic_store(&p->drain_running, 0);
+	atomic_store_explicit(&p->drain_running, 0, memory_order_release);
+
+	/* Wake drain thread from poll() */
+	if (p->stopfd >= 0) {
+		static const uint64_t one = 1;
+
+		write(p->stopfd, &one, sizeof(one));
+	}
+
 	if (p->drain_tid) {
 		lkl_host_ops.thread_join(p->drain_tid);
 		p->drain_tid = 0;
@@ -451,6 +607,20 @@ void pacing_destroy(struct pacing *p)
 		return;
 
 	pacing_stop(p);
+
+	/* Close timer-based drain fds */
+	if (p->timerfd >= 0) {
+		close(p->timerfd);
+		p->timerfd = -1;
+	}
+	if (p->datafd >= 0) {
+		close(p->datafd);
+		p->datafd = -1;
+	}
+	if (p->stopfd >= 0) {
+		close(p->stopfd);
+		p->stopfd = -1;
+	}
 
 	/* Drain thread has joined — queue access is now single-threaded */
 	spsc_drain_all(p->tcp_queue, &p->tcp_head, &p->tcp_tail,
@@ -515,6 +685,17 @@ int pacing_enqueue(struct pacing *p, void *pkt, int len, int class)
 
 		if (total > p->stats.bytes_queued_max)
 			p->stats.bytes_queued_max = total;
+	}
+
+	/*
+	 * Signal drain thread that new data is available.
+	 * Non-blocking write — failure is harmless (data is enqueued
+	 * regardless; drain thread finds it on next timer/event wake).
+	 */
+	{
+		static const uint64_t one = 1;
+
+		write(p->datafd, &one, sizeof(one));
 	}
 
 	return 0;
