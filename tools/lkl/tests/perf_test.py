@@ -10,7 +10,7 @@ iperf3 throughput through the transparent TCP proxy.
 Usage:
   sudo ./perf_test.py --bw 100 --rtt 800 --loss 1 --jitter 10 --duration 30
 """
-import os, sys, json, re, time, signal, socket, argparse, subprocess, threading
+import os, sys, re, time, argparse, subprocess, threading
 from pathlib import Path
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -269,11 +269,6 @@ def iperf3_get_throughput(result):
     return float(result["throughput_mbps"])
 
 
-def iperf3_get_retransmits(result):
-    if not result or "end" not in result:
-        return 0
-    return result["end"].get("sum_sent", {}).get("retransmits", 0)
-
 
 
 
@@ -338,7 +333,6 @@ def run_single_test(label, rtt, loss, wan_bw, duration, parallel, max_sessions,
     sampler.join(timeout=2)
 
     throughput = iperf3_get_throughput(result) if ok else 0.0
-    retransmits = iperf3_get_retransmits(result) if ok else 0
     avg_cpu = round(sum(cpu_samples) / len(cpu_samples), 2) if cpu_samples else 0.0
     avg_rss = round(sum(rss_samples) / len(rss_samples), 2) if rss_samples else 0.0
     peak_rss = round(max(rss_samples), 2) if rss_samples else 0.0
@@ -355,7 +349,6 @@ def run_single_test(label, rtt, loss, wan_bw, duration, parallel, max_sessions,
     return {
         "success": ok and throughput > 0,
         "throughput_mbps": throughput,
-        "retransmits": retransmits,
         "avg_cpu_pct": avg_cpu,
         "avg_rss_mb": avg_rss,
         "peak_rss_mb": peak_rss,
@@ -379,7 +372,7 @@ def main():
 
     header(f"Performance Test: RTT={args.rtt}ms, BW={args.bw}Mbps, "
            f"loss={args.loss}%, jitter={args.jitter}ms, "
-           f"P={args.parallel}, max_sessions={args.max_sessions}, rate_ctl=OFF")
+           f"P={args.parallel}, max_sessions={args.max_tcp_connections}")
 
     cleanup_previous()
 
@@ -396,7 +389,7 @@ def main():
     result = run_single_test(
         label=label, rtt=args.rtt, loss=args.loss,
         wan_bw=args.bw, duration=args.duration,
-        parallel=args.parallel, max_sessions=args.max_sessions,
+        parallel=args.parallel, max_sessions=args.max_tcp_connections,
         client_lan=client_lan, server_lan=server_lan,
         client_ns=client_ns, server_ns=server_ns,
         client_peer=client_peer, server_ip=server_ip, tmpdir=tmpdir,
@@ -407,7 +400,6 @@ def main():
 
     print(f"  {'Status:':<20} {GREEN}PASS{NC}" if result["success"] else f"  {'Status:':<20} {RED}FAIL{NC}")
     print(f"  {'Throughput:':<20} {result['throughput_mbps']:.2f} Mbps  ({efficiency:.1f}% of {args.bw}Mbps)")
-    print(f"  {'Retransmits:':<20} {result['retransmits']}")
     print(f"  {'CPU (avg):':<20} {result['avg_cpu_pct']:.1f}%")
     print(f"  {'RSS (avg/peak):':<20} {result['avg_rss_mb']:.1f}MB / {result['peak_rss_mb']:.1f}MB")
 

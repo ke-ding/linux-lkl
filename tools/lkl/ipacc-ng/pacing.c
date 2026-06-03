@@ -187,6 +187,17 @@ static void pacing_drain(struct pacing *p)
 	struct timespec now_ts;
 	uint64_t burst;
 
+	/* Sample queue depth once per drain cycle (time-weighted avg). */
+	{
+		uint64_t tb = atomic_load_explicit(&p->tcp_bytes,
+						   memory_order_relaxed);
+		uint64_t nb = atomic_load_explicit(&p->non_tcp_bytes,
+						   memory_order_relaxed);
+
+		atomic_fetch_add(&p->stats.q_depth_sum, tb + nb);
+		atomic_fetch_add(&p->stats.q_depth_samples, 1ULL);
+	}
+
 	/* --- Step 1: Earn credit from wall-clock time --- */
 	clock_gettime(CLOCK_MONOTONIC, &now_ts);
 	now_ns = (uint64_t)now_ts.tv_sec * 1000000000ULL +
@@ -287,45 +298,39 @@ static void pacing_drain(struct pacing *p)
 }
 
 /*
- * pacing_set_timer - Arm/disarm the pacing timer for the next wakeup.
+ * pacing_arm_timer - Arm or disarm the pacing timer for the next wakeup.
  *
- * Called after every drain cycle.  Decides when the drain thread should
- * next wake up based on queue state and credit availability.
+ * Returns 1 if the timer was armed (queue has data, drain should wake on
+ * timerfd only), or 0 if the timer was disarmed (queue empty, drain should
+ * wake on datafd for the next enqueue).
  *
- * When queues have data but credit is exhausted, the timer is armed for
- * MTU/bw_bytes (clamped at PACING_TIMER_MIN_NS floor, 500us).  When
- * queues are empty the timer is disarmed — poll() waits on datafd
- * (enqueue notification) only.
- *
- * No upper bound is needed: eventfd guarantees immediate wakeup when
- * new data is enqueued, so even a multi-second timer at 9.6 kbps is
- * safe — the drain thread cannot miss work.
+ * When the queue has data, waking on datafd creates a tight poll-wake-send
+ * loop where each enqueue from the TCP stack prematurely interrupts poll().
+ * By waking ONLY on the timer when data is already queued, each cycle earns
+ * the full credit interval instead of micro-credits that waste overhead.
  */
-static void pacing_set_timer(struct pacing *p)
+static int pacing_arm_timer(struct pacing *p)
 {
 	int has_data = !tcp_empty(p) || !non_tcp_empty(p);
 	struct itimerspec its;
 
 	if (!has_data) {
-		/* Queue empty: disarm timer, wait on eventfd only */
+		/* Queue empty: disarm timer, wake on eventfd only */
 		memset(&its, 0, sizeof(its));
 		if (timerfd_settime(p->timerfd, 0, &its, NULL) < 0)
 			ipacc_log(LOG_WARN,
 				  "pacing: timerfd_settime(disarm) failed: %s",
 				  strerror(errno));
-		return;
+		return 0;
 	}
 
 	/*
-	 * Queue has data but we exhausted our credit.  Schedule the next
-	 * wakeup when 1 MTU worth of credit accumulates.
+	 * Queue has data.  Arm a one-shot timer for 1 MTU worth of
+	 * credit — the drain thread polls timerfd+stopfd ONLY, so
+	 * datafd wakeups cannot steal cycles.
 	 */
 	uint64_t interval_ns;
 
-	/*
-	 * bw_bytes > 0 is guaranteed by pacing_init() validation,
-	 * so division by zero is impossible here.
-	 */
 	interval_ns = (uint64_t)IPACC_MAX_FRAME * 1000000000ULL
 		    / p->bw_bytes;
 
@@ -341,64 +346,103 @@ static void pacing_set_timer(struct pacing *p)
 		ipacc_log(LOG_WARN,
 			  "pacing: timerfd_settime(arm) failed: %s",
 			  strerror(errno));
+	return 1;
 }
 
 static void drain_thread(void *arg)
 {
 	struct pacing *p = arg;
-	struct pollfd pfds[3] = {
-		{ .fd = p->timerfd, .events = POLLIN },
-		{ .fd = p->datafd,  .events = POLLIN },
-		{ .fd = p->stopfd,  .events = POLLIN },
-	};
+	/* When timer_armed=1: poll timerfd+stopfd only (skip datafd).
+	 * When timer_armed=0: poll datafd+stopfd (wait for first enqueue). */
+	int timer_armed = 0;
 	int running = 1;
 
 	while (running) {
 		int ret;
+		int nfds;
 
-		/* Wait for any event: credit, data, or stop */
-		do {
-			ret = poll(pfds, 3, -1);
-		} while (ret < 0 && errno == EINTR);
+		if (timer_armed) {
+			/* Draining: wake on timer (credit) or stop only */
+			struct pollfd pfds[2];
 
-		if (ret < 0) {
-			ipacc_log(LOG_ERR, "pacing: poll() failed: %s",
-				  strerror(errno));
-			break;
-		}
+			pfds[0].fd = p->timerfd;
+			pfds[0].events = POLLIN;
+			pfds[1].fd = p->stopfd;
+			pfds[1].events = POLLIN;
+			nfds = 2;
 
-		/* --- Stop signal --- */
-		if (pfds[2].revents & POLLIN) {
-			uint64_t val;
+			do {
+				ret = poll(pfds, nfds, -1);
+			} while (ret < 0 && errno == EINTR);
 
-			read(p->stopfd, &val, sizeof(val));
-			running = atomic_load_explicit(&p->drain_running,
-						       memory_order_acquire);
-			if (!running)
+			if (ret < 0) {
+				ipacc_log(LOG_ERR, "pacing: poll(timer) failed: %s",
+					  strerror(errno));
 				break;
-			/* Spurious wake — continue */
-			continue;
-		}
+			}
 
-		/* Consume timer expiry */
-		if (pfds[0].revents & POLLIN) {
-			uint64_t expirations;
+			if (pfds[1].revents & POLLIN) {
+				uint64_t val;
 
-			read(p->timerfd, &expirations, sizeof(expirations));
-		}
+				read(p->stopfd, &val, sizeof(val));
+				running = atomic_load_explicit(
+					&p->drain_running,
+					memory_order_acquire);
+				if (!running)
+					break;
+				continue;
+			}
 
-		/* Consume data notification */
-		if (pfds[1].revents & POLLIN) {
-			uint64_t val;
+			if (pfds[0].revents & POLLIN) {
+				uint64_t expirations;
 
-			read(p->datafd, &val, sizeof(val));
+				read(p->timerfd, &expirations,
+				     sizeof(expirations));
+			}
+		} else {
+			/* Idle: wake on data or stop only */
+			struct pollfd pfds[2];
+
+			pfds[0].fd = p->datafd;
+			pfds[0].events = POLLIN;
+			pfds[1].fd = p->stopfd;
+			pfds[1].events = POLLIN;
+			nfds = 2;
+
+			do {
+				ret = poll(pfds, nfds, -1);
+			} while (ret < 0 && errno == EINTR);
+
+			if (ret < 0) {
+				ipacc_log(LOG_ERR, "pacing: poll(data) failed: %s",
+					  strerror(errno));
+				break;
+			}
+
+			if (pfds[1].revents & POLLIN) {
+				uint64_t val;
+
+				read(p->stopfd, &val, sizeof(val));
+				running = atomic_load_explicit(
+					&p->drain_running,
+					memory_order_acquire);
+				if (!running)
+					break;
+				continue;
+			}
+
+			if (pfds[0].revents & POLLIN) {
+				uint64_t val;
+
+				read(p->datafd, &val, sizeof(val));
+			}
 		}
 
 		/* Drain: earn credit, three-round scheduling, send */
 		pacing_drain(p);
 
-		/* Arm timer for next interval, or disarm if queue empty */
-		pacing_set_timer(p);
+		/* Arm timer if queue still has data, disarm otherwise */
+		timer_armed = pacing_arm_timer(p);
 
 		running = atomic_load_explicit(&p->drain_running,
 					       memory_order_acquire);

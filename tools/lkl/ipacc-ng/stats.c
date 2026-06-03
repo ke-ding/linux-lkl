@@ -47,8 +47,17 @@ void ipacc_stats_dump(struct ipacc_ctx *ctx)
 		ipacc_log(LOG_INFO, "  Dropped: Pkts: %llu  Bytes: %llu",
 			  (unsigned long long)ctx->pacing.stats.pkts_dropped,
 			  (unsigned long long)ctx->pacing.stats.bytes_dropped);
-		ipacc_log(LOG_INFO, "  Max Q Depth: %llu",
-			  (unsigned long long)ctx->pacing.stats.bytes_queued_max);
+		{
+			uint64_t sum = ctx->pacing.stats.q_depth_sum;
+			uint64_t n   = ctx->pacing.stats.q_depth_samples;
+			uint64_t avg = n ? sum / n : 0;
+
+			ipacc_log(LOG_INFO,
+				  "  Q Depth: avg: %llu  max: %llu  samples: %llu",
+				  (unsigned long long)avg,
+				  (unsigned long long)ctx->pacing.stats.bytes_queued_max,
+				  (unsigned long long)n);
+		}
 		ipacc_log(LOG_INFO, "  Max non-TCP share: %d%%",
 			  ctx->pacing.max_non_tcp_pct);
 	}

@@ -21,6 +21,8 @@ struct pacing_stats {
 	_Atomic uint64_t pkts_sent_tcp;
 	_Atomic uint64_t bytes_dropped;
 	_Atomic uint64_t pkts_dropped;
+	_Atomic uint64_t q_depth_samples;   /* drain-cycle samples */
+	_Atomic uint64_t q_depth_sum;	    /* sum of sampled bytes */
 	uint64_t	 bytes_queued_max; /* enqueue-only, no races */
 };
 
