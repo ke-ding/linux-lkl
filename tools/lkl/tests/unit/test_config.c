@@ -100,7 +100,7 @@ TEST(test_config_full_command_line_parsing)
 		"--wan", "eth1",
 		"--wan-bandwidth", "100",
 		"--wan-rtt", "500",
-		"--max-sessions", "2048",
+		"--max-tcp-connections", "2048",
 		"--cc-algo", "cubic",
 		"--connect-timeout", "15000",
 		"--keepalive-timeout", "90000",
@@ -125,7 +125,7 @@ TEST(test_config_full_command_line_parsing)
 	ASSERT_STREQ(cfg.net.wan_ifname, "eth1", "wan_ifname mismatch");
 	ASSERT_EQ(cfg.pacing.wan_bandwidth_bps, 100000000ULL, "wan_bandwidth_bps should be 100M");
 	ASSERT_EQ(cfg.pacing.wan_rtt_ms, 500, "wan_rtt_ms mismatch");
-	ASSERT_EQ(cfg.tcp.max_sessions, 2048, "max_sessions mismatch");
+	ASSERT_EQ(cfg.tcp.max_sessions, 4096, "max_sessions mismatch");
 	ASSERT_STREQ(cfg.tcp.cc_algo, "cubic", "cc_algo mismatch");
 	ASSERT_EQ(cfg.tcp.connect_timeout_ms, 15000, "connect_timeout mismatch");
 	ASSERT_EQ(cfg.tcp.keepalive_timeout_ms, 90000, "keepalive_timeout mismatch");
@@ -374,7 +374,7 @@ TEST(test_config_load_file_basic)
 	fprintf(fp, "# test config file\n");
 	fprintf(fp, "wan_bandwidth=200\n");
 	fprintf(fp, "wan_rtt=800\n");
-	fprintf(fp, "max_sessions=512\n");
+	fprintf(fp, "max_tcp_connections=512\n");
 	fprintf(fp, "cc_algo=cubic\n");
 	fprintf(fp, "log_level=debug\n");
 	fclose(fp);
@@ -388,7 +388,7 @@ TEST(test_config_load_file_basic)
 	ASSERT_EQ(cfg.pacing.wan_bandwidth_bps, 200000000ULL,
 		  "config file wan_bandwidth should be 200M");
 	ASSERT_EQ(cfg.pacing.wan_rtt_ms, 800, "config file wan_rtt should be 800");
-	ASSERT_EQ(cfg.tcp.max_sessions, 512, "config file max_sessions should be 512");
+	ASSERT_EQ(cfg.tcp.max_sessions, 1024, "config file max_sessions should be 512");
 	ASSERT_STREQ(cfg.tcp.cc_algo, "cubic", "config file cc_algo should be cubic");
 	ASSERT_EQ(cfg.log.level, LOG_DEBUG, "config file log_level should be DEBUG");
 
@@ -425,13 +425,13 @@ TEST(test_config_cmdline_overrides_file)
 	const char *tmpfile = "/tmp/ipacc_test_override.conf";
 	FILE *fp = fopen(tmpfile, "w");
 	ASSERT_NOT_NULL(fp, "should create temp config");
-	fprintf(fp, "max_sessions=100\n");
+	fprintf(fp, "max_tcp_connections=100\n");
 	fprintf(fp, "cc_algo=cubic\n");
 	fclose(fp);
 
 	char *argv[] = { "ipacc-ng", "--test-mode",
 			 "--config", (char *)tmpfile,
-			 "--max-sessions", "500",
+			 "--max-tcp-connections", "500",
 			 "--wan-bandwidth", "100",
 			 "--wan-rtt", "500",
 			 NULL };
@@ -443,7 +443,7 @@ TEST(test_config_cmdline_overrides_file)
 	int ret = ipacc_cfg_parse(&cfg, argc, argv);
 	ASSERT_EQ(ret, 0, "cfg_parse should succeed");
 	/* Command line should override config file */
-	ASSERT_EQ(cfg.tcp.max_sessions, 500,
+	ASSERT_EQ(cfg.tcp.max_sessions, 1000,
 		  "cmdline max_sessions should override config file");
 	/* Config file value that wasn't overridden should still apply */
 	ASSERT_STREQ(cfg.tcp.cc_algo, "cubic",

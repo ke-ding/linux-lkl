@@ -88,7 +88,7 @@ class TestCFG001ArgParsing:
         required_flags = [
             "--wan-bandwidth",
             "--wan-rtt",
-            "--max-sessions",
+            "--max-tcp-connections",
             "--cc-algo",
             "--log-level",
             "--log-file",
@@ -115,7 +115,7 @@ class TestCFG001ArgParsing:
              "--test-mode",
              "--wan-bandwidth", "100",
              "--wan-rtt", "500",
-             "--max-sessions", "4096",
+             "--max-tcp-connections", "4096",
              "--cc-algo", "bbr",
              "--connect-timeout", "10000",
              "--keepalive-time", "60",
@@ -178,7 +178,7 @@ class TestCFG003Defaults:
     TC-CFG-003: Optional parameters use documented defaults.
 
     Defaults per detailed design:
-      --max-sessions      4096
+      --max-tcp-connections      4096
       --cc-algo           bbr
       --connect-timeout   30000
       --keepalive-time    60
@@ -240,18 +240,18 @@ class TestCFG004InvalidValues:
         assert exit_code != 0, "negative RTT should be rejected"
 
     def test_max_sessions_negative_rejected(self):
-        """--max-sessions -1 is rejected."""
+        """--max-tcp-connections -1 is rejected."""
         exit_code, stderr = run_ipacc_start(
             "--test-mode", "--wan-bandwidth", "100", "--wan-rtt", "500",
-            "--max-sessions", "-1",
+            "--max-tcp-connections", "-1",
         )
         assert exit_code != 0, "negative max-sessions should be rejected"
 
     def test_max_sessions_zero_rejected(self):
-        """--max-sessions 0 is rejected."""
+        """--max-tcp-connections 0 is rejected."""
         exit_code, stderr = run_ipacc_start(
             "--test-mode", "--wan-bandwidth", "100", "--wan-rtt", "500",
-            "--max-sessions", "0",
+            "--max-tcp-connections", "0",
         )
         assert exit_code != 0, "zero max-sessions should be rejected"
 

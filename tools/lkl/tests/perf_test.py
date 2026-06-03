@@ -173,7 +173,7 @@ class Gateway:
                "--io-mode", "rawsock",
                "--wan-bandwidth", str(wan_bw), "--wan-rtt", str(wan_rtt),
                "--log-level", "info", "--log-file", str(self.log_path),
-               "--max-sessions", str(max_sessions)]
+               "--max-tcp-connections", str(max_sessions)]
         if extra_args:
             cmd.extend(extra_args)
         self.process = subprocess.Popen(
@@ -370,7 +370,7 @@ def main():
         description="WAN performance test using tc for WAN simulation")
     parser.add_argument("--duration", type=int, default=30, help="iperf3 duration (s)")
     parser.add_argument("--parallel", type=int, default=1, help="iperf3 parallel streams")
-    parser.add_argument("--max-sessions", type=int, default=2, help="max gateway sessions")
+    parser.add_argument("--max-tcp-connections", type=int, default=2, help="max gateway sessions")
     parser.add_argument("--bw", type=int, default=100, help="WAN bandwidth (Mbps)")
     parser.add_argument("--rtt", type=int, default=800, help="WAN RTT (ms)")
     parser.add_argument("--loss", type=float, default=0.0, help="WAN loss (pct)")

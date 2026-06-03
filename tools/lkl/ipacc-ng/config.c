@@ -56,7 +56,7 @@ static struct option long_options[] = {
 	{"wan",               required_argument, 0, OPT_WAN},
 	{"wan-bandwidth",     required_argument, 0, OPT_WAN_BANDWIDTH},
 	{"wan-rtt",           required_argument, 0, OPT_WAN_RTT},
-	{"max-sessions",      required_argument, 0, OPT_MAX_SESSIONS},
+	{"max-tcp-connections", required_argument, 0, OPT_MAX_SESSIONS},
 	{"cc-algo",           required_argument, 0, OPT_CC_ALGO},
 	{"connect-timeout",   required_argument, 0, OPT_CONNECT_TIMEOUT},
 	{"keepalive-timeout", required_argument, 0, OPT_KEEPALIVE_TIMEOUT},
@@ -279,14 +279,14 @@ int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path)
 				fprintf(stderr,
 					"config:%d: bad wan_rtt '%s'\n",
 					lineno, value);
-		} else if (!strcmp(key, "max_sessions")) {
+		} else if (!strcmp(key, "max_tcp_connections")) {
 			int tmp;
 
 			if (parse_int(value, &tmp) == 0)
-				cfg->tcp.max_sessions = tmp;
+				cfg->tcp.max_sessions = tmp << 1;
 			else
 				fprintf(stderr,
-					"config:%d: bad max_sessions '%s'\n",
+					"config:%d: bad max_tcp_connections '%s'\n",
 					lineno, value);
 		} else if (!strcmp(key, "cc_algo")) {
 			strncpy(cfg->tcp.cc_algo, value,
@@ -351,8 +351,8 @@ static void print_usage(const char *prog)
 	       "Optional:\n"
 	       "  --config <file>          Config file path"
 	       " (default: /etc/ipacc-ng.conf)\n"
-	       "  --max-sessions <n>       Max concurrent sessions"
-	       " (default: 256)\n"
+	       "  --max-tcp-connections <n>  Max concurrent TCP connections"
+	       " (default: 128)\n"
 	       "  --cc-algo <algo>         Congestion control algorithm"
 	       " (default: bbr)\n"
 	       "  --connect-timeout <ms>   Connection timeout ms"
@@ -477,7 +477,7 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 			int tmp;
 
 			if (parse_int(optarg, &tmp) == 0)
-				cfg->tcp.max_sessions = tmp;
+				cfg->tcp.max_sessions = tmp << 1;
 			break;
 		}
 		case OPT_CC_ALGO:
@@ -597,7 +597,7 @@ int ipacc_cfg_validate(const struct ipacc_cfg *cfg)
 	}
 
 	if (cfg->tcp.max_sessions < 1) {
-		fprintf(stderr, "max-sessions must be >= 1\n");
+		fprintf(stderr, "max-tcp-connections must be >= 1\n");
 		return -1;
 	}
 

@@ -245,7 +245,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		if (auto_mem_mb > 2048)
 			ipacc_log(LOG_WARN,
 				  "auto-calc kernel memory %lluMB is large; "
-				  "consider reducing --max-sessions or "
+				  "consider reducing --max-tcp-connections or "
 				  "setting --lkl-memory explicitly",
 				  (unsigned long long)auto_mem_mb);
 

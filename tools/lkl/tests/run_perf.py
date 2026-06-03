@@ -334,7 +334,7 @@ class Gateway:
             "--wan-rtt", str(wan_rtt),
             "--log-level", "info",
             "--log-file", str(self.log_path),
-            "--max-sessions", str(max_sessions),
+            "--max-tcp-connections", str(max_sessions),
             "--scps-tp", str(scps_tp),
         ]
         if extra_args:
