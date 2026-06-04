@@ -112,7 +112,7 @@ long zpoline_lkl_hook(int64_t a1, int64_t a2, int64_t a3,
 		if (!lkl_running)
 			ret = syscall(a1, a2, a3, a4, a5, a6, a7);
 		else
-			ret = lkl_sys_newfstatat(a2, (char *)a3, (void *)a4, a5);
+			ret = lkl_sys_fstatat(a2, (char *)a3, (void *)a4, a5);
 		break;
 	case __NR_epoll_create1:
 		return hijack_epoll_create1(a2);

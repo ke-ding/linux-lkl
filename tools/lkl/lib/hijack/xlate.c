@@ -601,11 +601,15 @@ int lkl_fcntl_cmd_xlate(int cmd)
 		return LKL_F_SETSIG;
 	case F_GETSIG:
 		return LKL_F_GETSIG;
-#ifndef LKL_CONFIG_64BIT
+#if F_GETLK != F_GETLK64
 	case F_GETLK64:
 		return LKL_F_GETLK64;
+#endif
+#if F_SETLK != F_SETLK64
 	case F_SETLK64:
 		return LKL_F_SETLK64;
+#endif
+#if F_SETLKW != F_SETLKW64
 	case F_SETLKW64:
 		return LKL_F_SETLKW64;
 #endif

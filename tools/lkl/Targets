@@ -50,3 +50,4 @@ LDLIBS_/binder-fuzzer-$(LKL_HOST_CONFIG_MMU) += $(LIBPROTOBUF_MUTATOR_LIBS)
 
 progs-$(LKL_HOST_CONFIG_IPACC_NG) += ipacc-ng/ipacc-ng
 LDLIBS_ipacc-ng/ipacc-ng-y += -lm
+LDFLAGS_ipacc-ng/ipacc-ng-y += -static
