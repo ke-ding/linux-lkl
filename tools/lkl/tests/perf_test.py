@@ -368,7 +368,14 @@ def main():
     parser.add_argument("--rtt", type=int, default=800, help="WAN RTT (ms)")
     parser.add_argument("--loss", type=float, default=0.0, help="WAN loss (pct)")
     parser.add_argument("--jitter", type=int, default=0, help="WAN jitter (ms)")
+    parser.add_argument("--no-pacing", action="store_true", help="Disable pacing in gateways")
+    parser.add_argument("--cc", type=str, default="bbr", help="Congestion control algorithm (default: bbr)")
     args = parser.parse_args()
+
+    extra_gw_args = []
+    if args.no_pacing:
+        extra_gw_args.append("--disable-pacing")
+    extra_gw_args += ["--cc-algo", args.cc]
 
     header(f"Performance Test: RTT={args.rtt}ms, BW={args.bw}Mbps, "
            f"loss={args.loss}%, jitter={args.jitter}ms, "
@@ -393,6 +400,7 @@ def main():
         client_lan=client_lan, server_lan=server_lan,
         client_ns=client_ns, server_ns=server_ns,
         client_peer=client_peer, server_ip=server_ip, tmpdir=tmpdir,
+        extra_gw_args=extra_gw_args,
     )
 
     header("Results")
@@ -411,10 +419,13 @@ def main():
             for line in gw_log.splitlines():
                 if any(kw in line for kw in ["BDP", "buffer", "rmem", "wmem",
                                               "initcwnd", "sessions", "throughput",
-                                              "bytes", "error", "ERROR", "WARN"]):
+                                              "bytes", "error", "ERROR", "WARN",
+                                              "Sent:", "Dropped:", "Q Depth:",
+                                              "pacing:", "Pacing", "EAGAIN",
+                                              "tcp_q=", "burst="]):
                     print(f"  [{gw_name}] {line.strip()[:120]}")
 
-    if efficiency < 70:
+    if efficiency < 90:
         print(f"\n{BOLD}{RED}*** Performance significantly below target! ***{NC}")
         print(f"  Expected near {args.bw} Mbps, got {result['throughput_mbps']:.1f} Mbps")
         print(f"  Efficiency: {efficiency:.1f}%")
