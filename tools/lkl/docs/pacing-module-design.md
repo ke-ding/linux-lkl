@@ -1,3 +1,7 @@
+> **DEPRECATED** (2026-06). The pacing module has been replaced by kernel-side
+> HTB+FQ qdisc scheduling. See `docs/superpowers/specs/2026-06-05-kernel-qdisc-htb-fq-pacing-design.md`
+> for the new architecture.
+
 # Pacing Module Design
 
 > **Current version: v2 (credit-accumulation model)** — implemented 2026-06.
