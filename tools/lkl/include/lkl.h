@@ -3,6 +3,8 @@
 
 #include "lkl_autoconf.h"
 
+#include <stdint.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -947,6 +949,61 @@ int lkl_qdisc_add(int ifindex, const char *root, const char *type);
  *            "root|type;root|type;..."
  */
 void lkl_qdisc_parse_add(int ifindex, const char *entries);
+
+/**
+ * lkl_netlink_sock - open a netlink socket
+ *
+ * @groups - multicast groups to join
+ */
+int lkl_netlink_sock(unsigned int groups);
+
+/**
+ * lkl_rtnl_talk - send a rtnetlink message and wait for ACK
+ *
+ * @fd - netlink socket fd
+ * @n - the netlink message
+ */
+int lkl_rtnl_talk(int fd, struct lkl_nlmsghdr *n);
+
+/**
+ * lkl_addattr_l - add a netlink attribute to a message
+ *
+ * @n - the netlink message
+ * @maxlen - max buffer size
+ * @type - attribute type
+ * @data - attribute payload
+ * @alen - payload length
+ */
+int lkl_addattr_l(struct lkl_nlmsghdr *n, unsigned int maxlen,
+		  int type, const void *data, int alen);
+
+/**
+ * lkl_htb_class_add - add an HTB class
+ *
+ * @ifindex - interface index
+ * @parent - parent class handle (e.g., TC_H_ROOT or qdisc handle)
+ * @handle - class handle
+ * @rate_bps - guaranteed rate in bps
+ * @ceil_bps - ceiling rate in bps
+ * @burst_bytes - burst size for rate
+ * @cburst_bytes - burst size for ceil
+ * @prio - priority (lower = higher)
+ */
+int lkl_htb_class_add(int ifindex, uint32_t parent, uint32_t handle,
+		      uint64_t rate_bps, uint64_t ceil_bps,
+		      uint64_t burst_bytes, uint64_t cburst_bytes,
+		      int prio);
+
+/**
+ * lkl_flower_filter_add - add a flower filter matching IP protocol
+ *
+ * @ifindex - interface index
+ * @parent - parent qdisc/class handle to attach under
+ * @classid - target class id for matching packets
+ * @ip_proto - IP protocol number to match (e.g., 6 for TCP)
+ */
+int lkl_flower_filter_add(int ifindex, uint32_t parent, uint32_t classid,
+			  int ip_proto);
 
 /**
  * lkl_sysctl - write a sysctl value

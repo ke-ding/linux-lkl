@@ -397,50 +397,145 @@ static unsigned long long time_ns(void)
 	return 1e9*ts.tv_sec + ts.tv_nsec;
 }
 
-static void lkl_timer_callback(union sigval sv)
-{
-	void (*fn)(void) = sv.sival_ptr;
+/*
+ * Dedicated timer thread -- replaces POSIX timer_create(SIGEV_THREAD).
+ *
+ * SIGEV_THREAD creates a new thread for every timer event, which is
+ * unusable for high-frequency pacing (BBR/FQ may fire ~7700 timers/sec
+ * at 90 Mbps).  Instead, a single thread blocks on
+ * pthread_cond_timedwait() and delivers the IRQ when the target time
+ * is reached.
+ *
+ * The condition variable is configured with CLOCK_MONOTONIC so that
+ * timer_set_oneshot (via pthread_cond_signal) can immediately interrupt
+ * a sleeping thread when the hrtimer is reprogrammed to an earlier
+ * deadline.  This avoids the lost-wakeup inherent in clock_nanosleep,
+ * which is not interruptible by pthread_cond_signal.
+ *
+ * Synchronisation:
+ *   - timer_lock protects target_ns, fn, running
+ *   - timer_cond signals the thread when target_ns is reprogrammed
+ *   - timer_set_oneshot: updates target_ns, signals cond
+ *   - timer_free: sets running=0, signals cond, joins thread
+ */
+static pthread_t       timer_thread;
+static pthread_mutex_t timer_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  timer_cond;
+static bool            timer_cond_inited;
+static bool            timer_running;
+static uint64_t        timer_target_ns; /* absolute CLOCK_MONOTONIC time */
+static void          (*timer_fn)(void);
 
-	fn();
+static void timer_cond_init(void)
+{
+	pthread_condattr_t attr;
+
+	if (timer_cond_inited)
+		return;
+	pthread_condattr_init(&attr);
+	pthread_condattr_setclock(&attr, CLOCK_MONOTONIC);
+	pthread_cond_init(&timer_cond, &attr);
+	pthread_condattr_destroy(&attr);
+	timer_cond_inited = true;
+}
+
+static void *timer_thread_fn(void *arg)
+{
+	(void)arg;
+
+	pthread_mutex_lock(&timer_lock);
+	while (timer_running) {
+		if (timer_target_ns == 0) {
+			/* No timer pending -- wait for work */
+			pthread_cond_wait(&timer_cond, &timer_lock);
+			continue;
+		}
+
+		/*
+		 * Block until the absolute CLOCK_MONOTONIC deadline.
+		 * pthread_cond_timedwait atomically releases the lock and
+		 * reacquires it on wake-up.  If timer_set_oneshot programs
+		 * an earlier time, its pthread_cond_signal (inside the
+		 * critical section) interrupts this wait immediately.
+		 */
+		struct timespec ts = {
+			.tv_sec  = (time_t)(timer_target_ns / 1000000000ULL),
+			.tv_nsec = (long)(timer_target_ns % 1000000000ULL),
+		};
+		int ret = pthread_cond_timedwait(&timer_cond, &timer_lock, &ts);
+
+		/*
+		 * ETIMEDOUT: our deadline expired.
+		 * 0 (spurious wake from signal): check whether the target
+		 *    time has passed anyway (reprogrammed or not).
+		 * EINTR: rare on Linux with NPTL; treat as spurious.
+		 */
+		if (ret == ETIMEDOUT && timer_target_ns != 0) {
+			void (*cb)(void) = timer_fn;
+
+			timer_target_ns = 0;
+			pthread_mutex_unlock(&timer_lock);
+			cb();	/* calls lkl_trigger_irq(timer_irq) */
+			pthread_mutex_lock(&timer_lock);
+		}
+		/* else: timer was cancelled or reprogrammed while we waited;
+		 * loop re-evaluates timer_target_ns */
+	}
+	pthread_mutex_unlock(&timer_lock);
+	return NULL;
 }
 
 static void *timer_alloc(void (*fn)(void))
 {
-	int err;
-	timer_t timer;
-	struct sigevent se =  {
-		.sigev_notify = SIGEV_THREAD,
-		.sigev_value = {
-			.sival_ptr = fn,
-		},
-		.sigev_notify_function = lkl_timer_callback,
-	};
-
-	err = timer_create(CLOCK_REALTIME, &se, &timer);
-	if (err)
-		return NULL;
-
-	return (void *)(long)timer;
+	timer_cond_init(); /* lazy init: first call sets up CLOCK_MONOTONIC condvar */
+	pthread_mutex_lock(&timer_lock);
+	timer_fn = fn;
+	if (!timer_running) {
+		timer_running = true;
+		timer_target_ns = 0;
+		pthread_mutex_unlock(&timer_lock);
+		if (pthread_create(&timer_thread, NULL,
+				   timer_thread_fn, NULL) != 0) {
+			pthread_mutex_lock(&timer_lock);
+			timer_running = false;
+			pthread_mutex_unlock(&timer_lock);
+			return NULL;
+		}
+		return (void *)1; /* non-NULL dummy handle */
+	}
+	pthread_mutex_unlock(&timer_lock);
+	return (void *)1; /* non-NULL dummy handle */
 }
 
 static int timer_set_oneshot(void *_timer, unsigned long ns)
 {
-	timer_t timer = (timer_t)(long)_timer;
-	struct itimerspec ts = {
-		.it_value = {
-			.tv_sec = ns / 1000000000,
-			.tv_nsec = ns % 1000000000,
-		},
-	};
+	(void)_timer;
 
-	return timer_settime(timer, 0, &ts, NULL);
+	/* ns is relative to lkl_ops->time() which uses CLOCK_MONOTONIC.
+	 * Convert to absolute monotonic time for pthread_cond_timedwait. */
+	pthread_mutex_lock(&timer_lock);
+	timer_target_ns = time_ns() + ns;
+	/* Wake the timer thread so it can re-evaluate the new deadline.
+	 * If it is currently blocked in pthread_cond_timedwait, this
+	 * immediately interrupts it so it can observe the new (potentially
+	 * earlier) target time. */
+	pthread_cond_signal(&timer_cond);
+	pthread_mutex_unlock(&timer_lock);
+
+	return 0;
 }
 
 static void timer_free(void *_timer)
 {
-	timer_t timer = (timer_t)(long)_timer;
+	(void)_timer;
 
-	timer_delete(timer);
+	pthread_mutex_lock(&timer_lock);
+	timer_running = false;
+	timer_target_ns = 0;
+	pthread_cond_signal(&timer_cond);
+	pthread_mutex_unlock(&timer_lock);
+
+	pthread_join(timer_thread, NULL);
 }
 
 static void panic(void)

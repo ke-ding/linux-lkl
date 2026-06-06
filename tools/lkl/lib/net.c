@@ -4,6 +4,7 @@
 #endif
 #include <string.h>
 #include <stdio.h>
+#include <stdint.h>
 #include "endian.h"
 #include <lkl_host.h>
 
@@ -207,7 +208,7 @@ int lkl_netdev_get_ifindex(int id)
 	return ret < 0 ? ret : ifr.lkl_ifr_ifindex;
 }
 
-static int netlink_sock(unsigned int groups)
+int lkl_netlink_sock(unsigned int groups)
 {
 	struct lkl_sockaddr_nl la;
 	int fd, err;
@@ -220,8 +221,10 @@ static int netlink_sock(unsigned int groups)
 	la.nl_family = LKL_AF_NETLINK;
 	la.nl_groups = groups;
 	err = lkl_sys_bind(fd, (struct lkl_sockaddr *)&la, sizeof(la));
-	if (err < 0)
+	if (err < 0) {
+		lkl_sys_close(fd);
 		return err;
+	}
 
 	return fd;
 }
@@ -391,7 +394,7 @@ int lkl_if_wait_ipv6_dad(int ifindex, void *addr)
 		struct lkl_ifaddrmsg	ifaddrmsg_info;
 	} req;
 
-	fd = netlink_sock(1 << (LKL_RTNLGRP_IPV6_IFADDR - 1));
+	fd = lkl_netlink_sock(1 << (LKL_RTNLGRP_IPV6_IFADDR - 1));
 	if (fd < 0)
 		return fd;
 
@@ -474,7 +477,7 @@ static int check_error(struct lkl_sockaddr_nl *nladdr, struct lkl_nlmsghdr *n,
 }
 
 static unsigned int seq;
-static int rtnl_talk(int fd, struct lkl_nlmsghdr *n)
+int lkl_rtnl_talk(int fd, struct lkl_nlmsghdr *n)
 {
 	int status;
 	struct lkl_sockaddr_nl nladdr = {.nl_family = LKL_AF_NETLINK};
@@ -500,8 +503,8 @@ static int rtnl_talk(int fd, struct lkl_nlmsghdr *n)
 	return status;
 }
 
-static int addattr_l(struct lkl_nlmsghdr *n, unsigned int maxlen,
-		     int type, const void *data, int alen)
+int lkl_addattr_l(struct lkl_nlmsghdr *n, unsigned int maxlen,
+		  int type, const void *data, int alen)
 {
 	int len = LKL_RTA_LENGTH(alen);
 	struct lkl_rtattr *rta;
@@ -515,7 +518,8 @@ static int addattr_l(struct lkl_nlmsghdr *n, unsigned int maxlen,
 				      LKL_NLMSG_ALIGN(n->nlmsg_len)));
 	rta->rta_type = type;
 	rta->rta_len = len;
-	memcpy(LKL_RTA_DATA(rta), data, alen);
+	if (alen > 0 && data)
+		memcpy(LKL_RTA_DATA(rta), data, alen);
 	n->nlmsg_len = LKL_NLMSG_ALIGN(n->nlmsg_len) + LKL_RTA_ALIGN(len);
 	return 0;
 }
@@ -548,17 +552,17 @@ int lkl_add_neighbor(int ifindex, int af, void* ip, void* mac)
 		return -1;
 	}
 
-	fd = netlink_sock(0);
+	fd = lkl_netlink_sock(0);
 	if (fd < 0)
 		return fd;
 
 	// create the IP attribute
-	addattr_l(&req.n, sizeof(req), LKL_NDA_DST, ip, addr_sz);
+	lkl_addattr_l(&req.n, sizeof(req), LKL_NDA_DST, ip, addr_sz);
 
 	// create the MAC attribute
-	addattr_l(&req.n, sizeof(req), LKL_NDA_LLADDR, mac, 6);
+	lkl_addattr_l(&req.n, sizeof(req), LKL_NDA_LLADDR, mac, 6);
 
-	err = rtnl_talk(fd, &req.n);
+	err = lkl_rtnl_talk(fd, &req.n);
 	lkl_sys_close(fd);
 	return err;
 }
@@ -590,14 +594,14 @@ static int ipaddr_modify(int cmd, int flags, int ifindex, int af, void *addr,
 		return -1;
 	}
 
-	fd = netlink_sock(0);
+	fd = lkl_netlink_sock(0);
 	if (fd < 0)
 		return fd;
 
 	// create the IP attribute
-	addattr_l(&req.n, sizeof(req), LKL_IFA_LOCAL, addr, addr_sz);
+	lkl_addattr_l(&req.n, sizeof(req), LKL_IFA_LOCAL, addr, addr_sz);
 
-	err = rtnl_talk(fd, &req.n);
+	err = lkl_rtnl_talk(fd, &req.n);
 
 	lkl_sys_close(fd);
 	return err;
@@ -633,7 +637,7 @@ static int iproute_modify(int cmd, unsigned int flags, int ifindex, int af,
 	int err, addr_sz;
 	int i, fd;
 
-	fd = netlink_sock(0);
+	fd = lkl_netlink_sock(0);
 	if (fd < 0) {
 		lkl_printf("netlink_sock error: %d\n", fd);
 		return fd;
@@ -655,7 +659,7 @@ static int iproute_modify(int cmd, unsigned int flags, int ifindex, int af,
 	}
 
 	if (gwaddr)
-		addattr_l(&req.n, sizeof(req),
+		lkl_addattr_l(&req.n, sizeof(req),
 				LKL_RTA_GATEWAY, gwaddr, addr_sz);
 
 	if (af == LKL_AF_INET && route_addr) {
@@ -667,7 +671,7 @@ static int iproute_modify(int cmd, unsigned int flags, int ifindex, int af,
 		netaddr =  htonl(netaddr);
 		*(unsigned int *)route_addr = netaddr;
 		req.r.rtm_dst_len = route_masklen;
-		addattr_l(&req.n, sizeof(req), LKL_RTA_DST,
+		lkl_addattr_l(&req.n, sizeof(req), LKL_RTA_DST,
 					route_addr, addr_sz);
 	}
 
@@ -685,7 +689,7 @@ static int iproute_modify(int cmd, unsigned int flags, int ifindex, int af,
 			(netaddr.in6_u.u6_addr8[15-rmbyte] << rmbit);
 		*(struct lkl_in6_addr *)route_addr = netaddr;
 		req.r.rtm_dst_len = route_masklen;
-		addattr_l(&req.n, sizeof(req), LKL_RTA_DST,
+		lkl_addattr_l(&req.n, sizeof(req), LKL_RTA_DST,
 					route_addr, addr_sz);
 	}
 
@@ -694,9 +698,9 @@ static int iproute_modify(int cmd, unsigned int flags, int ifindex, int af,
 			req.r.rtm_table = ifindex * 2;
 		else if (af == LKL_AF_INET6)
 			req.r.rtm_table = ifindex * 2 + 1;
-		addattr_l(&req.n, sizeof(req), LKL_RTA_OIF, &ifindex, addr_sz);
+		lkl_addattr_l(&req.n, sizeof(req), LKL_RTA_OIF, &ifindex, addr_sz);
 	}
-	err = rtnl_talk(fd, &req.n);
+	err = lkl_rtnl_talk(fd, &req.n);
 	lkl_sys_close(fd);
 	return err;
 }
@@ -746,7 +750,7 @@ static int iprule_modify(int cmd, int ifindex, int af, void *saddr)
 		return -1;
 	}
 
-	fd = netlink_sock(0);
+	fd = lkl_netlink_sock(0);
 	if (fd < 0)
 		return fd;
 
@@ -757,14 +761,14 @@ static int iprule_modify(int cmd, int ifindex, int af, void *saddr)
 
 	//set from address
 	req.r.rtm_src_len = 8 * addr_sz;
-	addattr_l(&req.n, sizeof(req), LKL_FRA_SRC, saddr, addr_sz);
+	lkl_addattr_l(&req.n, sizeof(req), LKL_FRA_SRC, saddr, addr_sz);
 
 	//use ifindex as table id
 	if (af == LKL_AF_INET)
 		req.r.rtm_table = ifindex * 2;
 	else if (af == LKL_AF_INET6)
 		req.r.rtm_table = ifindex * 2 + 1;
-	err = rtnl_talk(fd, &req.n);
+	err = lkl_rtnl_talk(fd, &req.n);
 
 	lkl_sys_close(fd);
 	return err;
@@ -795,18 +799,29 @@ static int qdisc_add(int cmd, int flags, int ifindex,
 		return -1;
 	}
 
-	if (strcmp(root, "root") == 0)
+	if (strcmp(root, "root") == 0) {
 		req.tc.tcm_parent = LKL_TC_H_ROOT;
+	} else {
+		unsigned int major = 0, minor = 0;
+
+		if (sscanf(root, "%x:%x", &major, &minor) == 2)
+			req.tc.tcm_parent = LKL_TC_H_MAKE(major << 16, minor);
+		else {
+			lkl_printf("qdisc: invalid parent format '%s' "
+				   "(expected root or hex:hex)\n", root);
+			return -1;
+		}
+	}
 	req.tc.tcm_ifindex = ifindex;
 
-	fd = netlink_sock(0);
+	fd = lkl_netlink_sock(0);
 	if (fd < 0)
 		return fd;
 
 	// create the qdisc attribute
-	addattr_l(&req.n, sizeof(req), LKL_TCA_KIND, type, strlen(type)+1);
+	lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_KIND, type, strlen(type)+1);
 
-	err = rtnl_talk(fd, &req.n);
+	err = lkl_rtnl_talk(fd, &req.n);
 	lkl_sys_close(fd);
 	return err;
 }
@@ -827,6 +842,11 @@ void lkl_qdisc_parse_add(int ifindex, const char *entries)
 	char strings[256];
 	int ret = 0;
 
+	if (strlen(entries) >= sizeof(strings)) {
+		lkl_printf("qdisc: entry string too long (%zu >= %zu)\n",
+			   strlen(entries), sizeof(strings));
+		return;
+	}
 	strcpy(strings, entries);
 
 	for (token = strtok_r(strings, ";", &saveptr); token;
@@ -840,4 +860,196 @@ void lkl_qdisc_parse_add(int ifindex, const char *entries)
 			return;
 		}
 	}
+}
+
+/* TCA_FLOWER enum values from include/uapi/linux/pkt_cls.h */
+#define LKL_TCA_FLOWER_UNSPEC           0
+#define LKL_TCA_FLOWER_CLASSID          1
+#define LKL_TCA_FLOWER_KEY_ETH_TYPE     8  /* be16, enum value from pkt_cls.h */
+#define LKL_TCA_FLOWER_KEY_IP_PROTO     9  /* u8 */
+
+int lkl_htb_class_add(int ifindex, uint32_t parent, uint32_t handle,
+		      uint64_t rate_bps, uint64_t ceil_bps,
+		      uint64_t burst_bytes, uint64_t cburst_bytes,
+		      int prio)
+{
+	struct {
+		struct lkl_nlmsghdr n;
+		struct lkl_tcmsg tc;
+		char buf[2048];
+	} req = {
+		.n.nlmsg_len = LKL_NLMSG_LENGTH(sizeof(struct lkl_tcmsg)),
+		.n.nlmsg_flags = LKL_NLM_F_REQUEST | LKL_NLM_F_CREATE |
+				 LKL_NLM_F_EXCL,
+		.n.nlmsg_type = LKL_RTM_NEWTCLASS,
+		.tc.tcm_family = LKL_AF_UNSPEC,
+		.tc.tcm_ifindex = ifindex,
+		.tc.tcm_parent = parent,
+		.tc.tcm_info   = htons(0x0800), /* ETH_P_IP */
+		.tc.tcm_handle = handle,
+	};
+	struct lkl_tc_htb_opt hopt;
+	struct lkl_rtattr *tca_opt;
+	int fd, err;
+
+	fd = lkl_netlink_sock(0);
+	if (fd < 0)
+		return fd;
+
+	/* TCA_KIND = "htb" */
+	if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_KIND, "htb", 4)) {
+		lkl_sys_close(fd);
+		return -1;
+	}
+
+	/* Start TCA_OPTIONS nest */
+	tca_opt = (struct lkl_rtattr *)((void *)&req.n +
+					LKL_NLMSG_ALIGN(req.n.nlmsg_len));
+	if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_OPTIONS, NULL, 0)) {
+		lkl_sys_close(fd);
+		return -1;
+	}
+
+	/* TCA_HTB_PARMS.
+	 * buffer/cbuffer must be in PSCHED ticks: buffer_ticks =
+	 * burst_bytes * PSCHED_TICKS_PER_SEC / (ceil_rate_bytes_per_sec).
+	 * This matches what iproute2 tc sends.  The kernel converts
+	 * back via PSCHED_TICKS2NS (x << PSCHED_SHIFT, shift=6).
+	 */
+	memset(&hopt, 0, sizeof(hopt));
+	hopt.rate.rate = (rate_bps + 7) / 8;
+	{
+		uint64_t ceil_Bps = ceil_bps > 0 ? (ceil_bps + 7) / 8 : 1;
+
+		hopt.ceil.rate = (unsigned int)ceil_Bps;
+		hopt.buffer  = (unsigned int)(burst_bytes * 1000000ULL / ceil_Bps);
+		hopt.cbuffer = (unsigned int)(cburst_bytes * 1000000ULL / ceil_Bps);
+		if (hopt.buffer == 0 && burst_bytes > 0)
+			hopt.buffer = 1;
+		if (hopt.cbuffer == 0 && cburst_bytes > 0)
+			hopt.cbuffer = 1;
+	}
+	hopt.prio = prio;
+	if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_HTB_PARMS, &hopt,
+			  sizeof(hopt))) {
+		lkl_sys_close(fd);
+		return -1;
+	}
+
+	/* TCA_HTB_RATE64 / CEIL64: kernel expects bytes/sec, bps->Bps */
+	{
+		uint64_t rate64 = (rate_bps + 7) / 8;
+		uint64_t ceil64 = (ceil_bps + 7) / 8;
+
+		if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_HTB_RATE64,
+				  &rate64, sizeof(rate64))) {
+			lkl_sys_close(fd);
+			return -1;
+		}
+		if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_HTB_CEIL64,
+				  &ceil64, sizeof(ceil64))) {
+			lkl_sys_close(fd);
+			return -1;
+		}
+	}
+
+	/* Close TCA_OPTIONS nest */
+	tca_opt->rta_len = (void *)&req.n + req.n.nlmsg_len - (void *)tca_opt;
+
+	err = lkl_rtnl_talk(fd, &req.n);
+	lkl_sys_close(fd);
+	return err;
+}
+
+int lkl_flower_filter_add(int ifindex, uint32_t parent, uint32_t classid,
+			  int ip_proto)
+{
+	struct {
+		struct lkl_nlmsghdr n;
+		struct lkl_tcmsg tc;
+		char buf[1024];
+	} req = {
+		.n.nlmsg_len = LKL_NLMSG_LENGTH(sizeof(struct lkl_tcmsg)),
+		.n.nlmsg_flags = LKL_NLM_F_REQUEST | LKL_NLM_F_CREATE |
+				 LKL_NLM_F_EXCL,
+		.n.nlmsg_type = LKL_RTM_NEWTFILTER,
+		.tc.tcm_family = LKL_AF_UNSPEC,
+		.tc.tcm_ifindex = ifindex,
+		.tc.tcm_parent = parent,
+		.tc.tcm_info   = htons(0x0800), /* ETH_P_IP */
+	};
+	struct lkl_rtattr *tca_opt;
+	int fd, err;
+
+	lkl_printf("flower: ifindex=%d parent=0x%x classid=0x%x proto=%d\n",
+		   ifindex, parent, classid, ip_proto);
+
+	fd = lkl_netlink_sock(0);
+	if (fd < 0) {
+		lkl_printf("flower: netlink_sock failed: %s\n",
+			   lkl_strerror(fd));
+		return fd;
+	}
+
+	/* TCA_KIND = "flower" */
+	if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_KIND, "flower", 7)) {
+		lkl_printf("flower: addattr_l TCA_KIND failed\n");
+		lkl_sys_close(fd);
+		return -1;
+	}
+
+	/* Start TCA_OPTIONS nest */
+	tca_opt = (struct lkl_rtattr *)((void *)&req.n +
+					LKL_NLMSG_ALIGN(req.n.nlmsg_len));
+	if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_OPTIONS, NULL, 0)) {
+		lkl_printf("flower: addattr_l TCA_OPTIONS start failed\n");
+		lkl_sys_close(fd);
+		return -1;
+	}
+
+	/* TCA_FLOWER_CLASSID -- target class */
+	if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_FLOWER_CLASSID, &classid,
+			  sizeof(classid))) {
+		lkl_printf("flower: addattr_l CLASSID failed\n");
+		lkl_sys_close(fd);
+		return -1;
+	}
+
+	/* TCA_FLOWER_KEY_ETH_TYPE = IPv4 (required by kernel) */
+	{
+		uint16_t eth_type = htons(0x0800); /* ETH_P_IP */
+		if (lkl_addattr_l(&req.n, sizeof(req),
+				  LKL_TCA_FLOWER_KEY_ETH_TYPE,
+				  &eth_type, sizeof(eth_type))) {
+			lkl_printf("flower: addattr_l ETH_TYPE failed\n");
+			lkl_sys_close(fd);
+			return -1;
+		}
+	}
+
+	/* TCA_FLOWER_KEY_IP_PROTO (u8) */
+	{
+		uint8_t proto = (uint8_t)ip_proto;
+		if (lkl_addattr_l(&req.n, sizeof(req),
+				  LKL_TCA_FLOWER_KEY_IP_PROTO,
+				  &proto, sizeof(proto))) {
+			lkl_printf("flower: addattr_l IP_PROTO failed\n");
+			lkl_sys_close(fd);
+			return -1;
+		}
+	}
+
+	/* Close TCA_OPTIONS nest */
+	tca_opt->rta_len = (void *)&req.n + req.n.nlmsg_len - (void *)tca_opt;
+
+	err = lkl_rtnl_talk(fd, &req.n);
+	lkl_sys_close(fd);
+
+	if (err < 0)
+		lkl_printf("flower: rtnl_talk failed: %s (%d)\n",
+			   lkl_strerror(err), err);
+	else
+		lkl_printf("flower: filter added OK\n");
+
+	return err;
 }
