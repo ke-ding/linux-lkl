@@ -1,0 +1,20 @@
+{
+  "target_bw_mbps": 100,
+  "avg_mbps": 99.58,
+  "stdev_mbps": 0.18,
+  "efficiency_pct": 99.6,
+  "num_trials": 10,
+  "duration_s": 30,
+  "individual_results": [
+    99.75,
+    99.64,
+    99.54,
+    99.43,
+    99.61,
+    99.75,
+    99.15,
+    99.65,
+    99.68,
+    99.57
+  ]
+}

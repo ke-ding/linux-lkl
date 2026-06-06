@@ -1,0 +1,13 @@
+{
+  "target_bw_mbps": 0.064,
+  "avg_mbps": 0.03,
+  "stdev_mbps": 0.0,
+  "efficiency_pct": 54.6,
+  "num_trials": 3,
+  "duration_s": 30,
+  "individual_results": [
+    0.03,
+    0.03,
+    0.03
+  ]
+}
