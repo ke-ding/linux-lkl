@@ -7,3 +7,5 @@ test_rate_ctl
 test_scps
 test_session
 test_stats
+/test_qdisc
+/test_flower_live

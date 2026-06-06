@@ -17,7 +17,6 @@
  */
 #include "test_common.h"
 #include "session.h"
-#include "pacing.h"
 #include "main.h"
 
 /* Reset mock time at start of each test */
@@ -51,17 +50,17 @@ TEST(test_session_registry_init)
 TEST(test_session_alloc_within_limit)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 3);
 
-	struct ipacc_session *s1 = session_alloc(&reg, &rate_cfg);
-	struct ipacc_session *s2 = session_alloc(&reg, &rate_cfg);
-	struct ipacc_session *s3 = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *s1 = session_alloc(&reg, &qdisc);
+	struct ipacc_session *s2 = session_alloc(&reg, &qdisc);
+	struct ipacc_session *s3 = session_alloc(&reg, &qdisc);
 
 	ASSERT_NOT_NULL(s1, "first session should be allocated");
 	ASSERT_NOT_NULL(s2, "second session should be allocated");
@@ -69,7 +68,7 @@ TEST(test_session_alloc_within_limit)
 	ASSERT_EQ(reg.count, 3, "count should be 3");
 
 	/* Fourth allocation should fail */
-	struct ipacc_session *s4 = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *s4 = session_alloc(&reg, &qdisc);
 	ASSERT_NULL(s4, "fourth session should fail (limit reached)");
 	ASSERT_EQ(reg.count, 3, "count should still be 3 after failed alloc");
 
@@ -79,7 +78,7 @@ TEST(test_session_alloc_within_limit)
 	session_free(&reg, s3);
 
 	/* After freeing, new allocation should succeed */
-	struct ipacc_session *s5 = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *s5 = session_alloc(&reg, &qdisc);
 	ASSERT_NOT_NULL(s5, "session should be allocatable after frees");
 
 	session_free(&reg, s5);
@@ -93,25 +92,25 @@ TEST(test_session_alloc_within_limit)
 TEST(test_session_max_limit_enforced)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 10);
 
 	/* Allocate up to limit */
 	struct ipacc_session *sessions[10];
 	for (int i = 0; i < 10; i++) {
-		sessions[i] = session_alloc(&reg, &rate_cfg);
+		sessions[i] = session_alloc(&reg, &qdisc);
 		ASSERT_NOT_NULL(sessions[i], "session should be allocated");
 	}
 
 	ASSERT_EQ(reg.count, 10, "count should equal max");
 
 	/* 11th should fail */
-	struct ipacc_session *s11 = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *s11 = session_alloc(&reg, &qdisc);
 	ASSERT_NULL(s11, "11th session should be rejected");
 
 	/* Cleanup */
@@ -128,15 +127,15 @@ TEST(test_session_max_limit_enforced)
 TEST(test_session_initial_state_is_free_or_default)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 10);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
 	/* Default state after alloc should be FREE (0) */
@@ -174,18 +173,18 @@ TEST(test_session_state_enum_values)
 TEST(test_session_buffer_sized_by_bdp)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000; /* 100 Mbps */
-	rate_cfg.wan_rtt_ms = 500;              /* 500ms RTT */
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000; /* 100 Mbps */
+	qdisc.wan_rtt_ms = 500;              /* 500ms RTT */
 
 	/* BDP = 100M * 0.5 / 8 = 6.25 MB */
 	/* buf_size = clamp(2 * BDP, 64KB, 32MB) = clamp(12.5MB, 64KB, 32MB) = 12.5MB */
 
 	session_registry_init(&reg, 10);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
 	ASSERT_NOT_NULL(sess->buf[DIR_LAN2WAN].data,
@@ -221,15 +220,15 @@ TEST(test_session_buffer_sized_by_bdp)
 TEST(test_session_buffer_bidirectional_independence)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 10);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
 	/* Write data to LAN2WAN buffer */
@@ -263,15 +262,15 @@ TEST(test_session_buffer_bidirectional_independence)
 TEST(test_session_buffer_overflow_rejected)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 10);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
 	/* Fill buffer to capacity */
@@ -321,15 +320,15 @@ TEST(test_session_buffer_reset)
 TEST(test_session_hash_insert_and_lookup)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 100);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
 	/* Set up session 5-tuple */
@@ -362,15 +361,15 @@ TEST(test_session_hash_insert_and_lookup)
 TEST(test_session_lookup_by_fd)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 100);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
 	sess->lan_fd = 42;
@@ -396,15 +395,15 @@ TEST(test_session_lookup_by_fd)
 TEST(test_session_free_releases_resources)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 100);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
 	/* Set fds */
@@ -558,18 +557,18 @@ TEST(test_session_connect_timeout_cleans_expired)
 	 * struct-copy bug that plagued the old disabled test.
 	 */
 	struct ipacc_ctx ctx;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	memset(&ctx, 0, sizeof(ctx));
 	session_registry_init(&ctx.sessions, 100);
 	ctx.sessions.max_sessions = 100;
 
 	/* Allocate through ctx.sessions so timeout_scan sees the same registry */
-	struct ipacc_session *sess = session_alloc(&ctx.sessions, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&ctx.sessions, &qdisc);
 
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 	ASSERT_EQ(ctx.sessions.count, 1, "count should be 1 after alloc");
@@ -601,16 +600,16 @@ TEST(test_session_keepalive_timeout_cleans_idle)
 	 * keepalive_timeout_ms are cleaned up.
 	 */
 	struct ipacc_ctx ctx;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	memset(&ctx, 0, sizeof(ctx));
 	session_registry_init(&ctx.sessions, 100);
 
-	struct ipacc_session *sess = session_alloc(&ctx.sessions, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&ctx.sessions, &qdisc);
 
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
@@ -639,16 +638,16 @@ TEST(test_session_active_not_timed_out)
 	 * TC-SESS-003: Sessions with recent activity are NOT cleaned up.
 	 */
 	struct ipacc_ctx ctx;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	memset(&ctx, 0, sizeof(ctx));
 	session_registry_init(&ctx.sessions, 100);
 
-	struct ipacc_session *sess = session_alloc(&ctx.sessions, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&ctx.sessions, &qdisc);
 
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
@@ -680,15 +679,15 @@ TEST(test_session_state_transitions_full_lifecycle)
 	 * FREE → ACCEPTING → CONNECTING → ESTABLISHED → HALF_CLOSE → CLOSED
 	 */
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 10);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 	ASSERT_EQ(sess->state, SESS_FREE, "initial state: FREE");
@@ -725,15 +724,15 @@ TEST(test_session_rst_triggers_cleanup)
 	 * from CLOSED state with proper cleanup.
 	 */
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 10);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 	ASSERT_EQ(reg.count, 1, "count should be 1");

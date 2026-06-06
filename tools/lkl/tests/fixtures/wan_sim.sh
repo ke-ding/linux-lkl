@@ -1,117 +1,95 @@
-#!/usr/bin/env bash
-#
-# wan_sim.sh — configure tc-based WAN simulation on a veth pair
-#
-# Models a physical serial WAN link: a bottleneck at exactly bw_mbps
-# followed by a fixed propagation delay (one_way = rtt / 2).  htb
-# shapes egress to the link rate; netem adds the propagation delay.
-# htb queues excess rather than dropping, so there is no artificial
-# packet loss — just the queuing delay a real serialiser would impose.
+#!/bin/bash
+# wan_sim.sh - Apply tc-netem + tc-ingress-police on a single veth interface.
 #
 # Usage:
-#   wan_sim.sh setup <iface> <bw_mbps> <rtt_ms> [loss_pct] [jitter_ms]
+#   wan_sim.sh setup   <iface> <bw_mbps> <rtt_ms> [loss_pct] [jitter_ms]
 #   wan_sim.sh teardown <iface>
 #
-set -e
+# Each call applies ONE-WAY parameters to one end of the WAN veth pair.
+# Call on both wan0 and wan1 so the round-trip sees the full RTT/Loss/Jitter.
+#
+#   one_way_delay = rtt_ms / 2
+#   one_way_loss  = 1 - sqrt(1 - loss_pct/100)   (per-direction loss)
+#   one_way_jitter= jitter_ms / sqrt(2)
+#   police rate   = bw_mbps (Mbit/s)             (full bandwidth per direction)
 
-cmd="$1"
-iface="$2"
-shift 2 2>/dev/null || true
+set -euo pipefail
 
-case "$cmd" in
-setup)
-	bw_mbps="$1"
-	rtt_ms="$2"
-	loss_pct="${3:-0.0}"
-	jitter_ms="${4:-0}"
+CMD="${1:-}"
+IFACE="${2:-}"
+BW_MBPS="${3:-100}"
+RTT_MS="${4:-0}"
+LOSS_PCT="${5:-0}"
+JITTER_MS="${6:-0}"
 
-	# --- per-side derivations ------------------------------------------------
-	# The user supplies *round-trip* parameters.  Each veth end applies
-	# half of the delay and the per-side equivalents of loss / jitter so
-	# that a packet traversing both ends sees the exact configured values.
-	#
-	#   RTT:    each side delays by rtt_ms / 2, sum = rtt_ms.
-	#   Loss:   round-trip loss = 1 - (1 - p_one)^2
-	#           =>  p_one = 1 - sqrt(1 - loss_pct / 100)
-	#   Jitter: independent random variables add in quadrature
-	#           =>  jitter_one = jitter_ms / sqrt(2)
+usage() {
+    echo "Usage: $0 setup|teardown <iface> [bw_mbps] [rtt_ms] [loss_pct] [jitter_ms]"
+    exit 1
+}
 
-	one_way_ms=$((rtt_ms / 2))
+if [ "$CMD" != "setup" ] && [ "$CMD" != "teardown" ]; then
+    usage
+fi
 
-	# --- htb burst -----------------------------------------------------------
-	# A physical serial link cannot "burst" above its line rate — every
-	# bit is clocked out at exactly bw_mbps.  The burst parameter here
-	# exists only to avoid kernel qdisc timer artefacts: with the default
-	# burst (a few kB), the kernel's ~4 ms timer tick (HZ=250) would
-	# artificially throttle a flow whose tokens are depleted, even though
-	# the physical wire would happily serialise the next packet.
-	#
-	#   burst = bw_mbps [Mbit/s] × 500 [bytes / Mbit/s]   (4 ms of BW)
-	#
-	#   - 100 Mbps →   50 KB  (≈ 35 × 1500 B packets)
-	#   -   1 Gbps →  500 KB
-	#   -  10 Gbps →    5 MB
-	#
-	#   Floor: 2 × MTU ≈ 3 KB so that at least one jumbo frame fits.
-	burst=$(( bw_mbps * 500 ))
-	[ "$burst" -lt 3072 ] && burst=3072
+if [ -z "$IFACE" ]; then
+    echo "ERROR: interface name required"
+    exit 1
+fi
 
-	# --- netem queue limit ---------------------------------------------------
-	# After htb has shaped traffic to bw_mbps, the shaped stream enters
-	# the netem qdisc which holds every packet for one_way_ms.  The
-	# occupancy of this "delay line" is exactly the one-way BDP:
-	#
-	#   BDP₁₋way = bw_mbps [Mbit/s] × one_way_ms [ms] / 8   [kB]
-	#            = bw_mbps × one_way_ms × 125                  [bytes]
-	#
-	#   limit = ceil(BDP₁₋way / 1500) × 1.5                    [packets]
-	#
-	#   - 100 Mbps, 400 ms one-way →   5 MB  →  ~5 000 pkts
-	#   -   1 Gbps, 100 ms one-way →  12.5 MB → ~12 500 pkts
-	#   - 9.6 kbps, 750 ms one-way →   0.9 KB → floor 128 pkts (ARP safety)
-	bdp_one_way=$(( bw_mbps * one_way_ms * 125 ))
-	limit_pkts=$(( bdp_one_way / 1500 * 3 / 2 ))
-	[ "$limit_pkts" -lt 128 ] && limit_pkts=128
+if ! ip link show "$IFACE" &>/dev/null; then
+    echo "ERROR: interface $IFACE does not exist"
+    exit 1
+fi
 
-	# --- per-side loss & jitter ----------------------------------------------
-	p_one=$(awk -v L="$loss_pct" 'BEGIN { printf "%.4f", 100*(1 - sqrt(1 - L/100)) }')
-	j_one=$(awk -v J="$jitter_ms" 'BEGIN { printf "%.2f", J / sqrt(2) }')
+do_teardown() {
+    tc qdisc del dev "$IFACE" ingress 2>/dev/null || true
+    tc qdisc del dev "$IFACE" root 2>/dev/null || true
+}
 
-	netem_args="delay ${one_way_ms}ms limit ${limit_pkts}"
-	loss_is_zero=$(awk -v p="$p_one" 'BEGIN { print (p <= 0.00005) ? 1 : 0 }')
-	if [ "$loss_is_zero" -eq 0 ]; then
-		netem_args="${netem_args} loss random ${p_one}%"
-	fi
-	jitter_is_zero=$(awk -v j="$j_one" 'BEGIN { print (j <= 0.005) ? 1 : 0 }')
-	if [ "$jitter_is_zero" -eq 0 ]; then
-		netem_args="${netem_args} ${j_one}ms"
-	fi
+if [ "$CMD" = "teardown" ]; then
+    do_teardown
+    echo "wan_sim: cleared $IFACE"
+    exit 0
+fi
 
-	# --- apply ---------------------------------------------------------------
-	tc qdisc del dev "$iface" root    2>/dev/null || true
-	tc qdisc del dev "$iface" ingress 2>/dev/null || true
+# --- setup ---
+do_teardown
 
-	# htb root: shape egress to bw_mbps (queues, never drops)
-	tc qdisc add dev "$iface" root handle 1: htb default 1
-	tc class add dev "$iface" parent 1: classid 1:1 \
-		htb rate "${bw_mbps}mbit" burst "${burst}b"
+# Compute one-way parameters
+ONE_WAY_MS=$(awk "BEGIN { printf \"%.1f\", ${RTT_MS} / 2.0 }")
+ONE_WAY_LOSS=$(awk "BEGIN { printf \"%.6f\", 100.0 * (1.0 - sqrt(1.0 - ${LOSS_PCT}/100.0)) }")
+ONE_WAY_JITTER=$(awk "BEGIN { printf \"%.1f\", ${JITTER_MS} / sqrt(2.0) }")
 
-	# netem child: propagation delay + optional loss/jitter
-	tc qdisc add dev "$iface" parent 1:1 handle 10: netem ${netem_args}
+# Police burst: bw_mbps * 125 KB (1 BDP at 1000ms RTT)
+BURST_KB=$(awk "BEGIN { printf \"%d\", ${BW_MBPS} * 125 }")
+if [ "$BURST_KB" -lt 16 ]; then
+    BURST_KB=16
+fi
 
-	echo "wan_sim: iface=$iface bw=${bw_mbps}Mbps rtt=${rtt_ms}ms"
-	echo "  htb: rate=${bw_mbps}Mbit burst=${burst}B"
-	echo "  netem: delay=${one_way_ms}ms limit=${limit_pkts}pkts"
-	echo "  loss=${p_one}% jitter=${j_one}ms"
-	;;
+# Netem queue limit: 2xBDP of pkts so TCP cwnd bursts (BBR cwnd ~ 2xBDP)
+# fit without tail-drop.  BDP_bytes = BW_bps * RTT_s; limit = 2xBDP/1500 + safety
+NETEM_LIMIT=$(awk "BEGIN { bdp = ${BW_MBPS} * 125000.0 * ${RTT_MS} / 1000.0; printf \"%d\", int(2 * bdp / 1500 + 1000) }")
+if [ "$NETEM_LIMIT" -lt 2000 ]; then
+    NETEM_LIMIT=2000
+fi
 
-teardown)
-	tc qdisc del dev "$iface" root    2>/dev/null || true
-	tc qdisc del dev "$iface" ingress 2>/dev/null || true
-	;;
+# Apply egress netem (delay + loss + jitter) with large queue limit
+NETEM_CMD="tc qdisc add dev $IFACE root handle 1: netem delay ${ONE_WAY_MS}ms limit ${NETEM_LIMIT}"
+if awk "BEGIN { exit(${ONE_WAY_LOSS} > 0.0001 ? 0 : 1) }"; then
+    NETEM_CMD="$NETEM_CMD loss ${ONE_WAY_LOSS}%"
+fi
+if awk "BEGIN { exit(${ONE_WAY_JITTER} > 0.05 ? 0 : 1) }"; then
+    NETEM_CMD="$NETEM_CMD ${ONE_WAY_JITTER}ms"
+fi
+echo "wan_sim($IFACE): $NETEM_CMD"
+eval "$NETEM_CMD"
 
-*)
-	echo "Usage: $0 setup|teardown <iface> [bw_mbps rtt_ms [loss_pct [jitter_ms]]]"
-	exit 1
-	;;
-esac
+# Apply ingress police (bandwidth cap)
+echo "wan_sim($IFACE): tc qdisc add dev $IFACE ingress"
+tc qdisc add dev "$IFACE" ingress
+
+POLICE_FILTER="tc filter add dev $IFACE parent ffff: protocol all prio 1 u32 match u32 0 0 police rate ${BW_MBPS}mbit burst ${BURST_KB}kb drop flowid :1"
+echo "wan_sim($IFACE): $POLICE_FILTER"
+eval "$POLICE_FILTER"
+
+echo "wan_sim($IFACE): done (bw=${BW_MBPS}Mbps rtt=${RTT_MS}ms one_way=${ONE_WAY_MS}ms burst=${BURST_KB}kb)"

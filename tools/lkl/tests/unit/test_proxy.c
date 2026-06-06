@@ -21,7 +21,6 @@
 #include "tcp_hook.h"
 #include "main.h"
 #include "session.h"
-#include "pacing.h"
 
 /* ================================================================
  * TC-PROXY-001: TCP hook registration
@@ -79,11 +78,11 @@ TEST(test_tcp_hook_invalid_nd_id)
 TEST(test_proxy_multiple_sessions_independent)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 50);
 
@@ -92,7 +91,7 @@ TEST(test_proxy_multiple_sessions_independent)
 	uint16_t ports[] = { 8000, 8001, 8002, 8003, 8004 };
 
 	for (int i = 0; i < 5; i++) {
-		sessions[i] = session_alloc(&reg, &rate_cfg);
+		sessions[i] = session_alloc(&reg, &qdisc);
 		ASSERT_NOT_NULL(sessions[i], "session should be allocated");
 
 		sessions[i]->orig_src_ip = 0x0a000001;
@@ -143,15 +142,15 @@ TEST(test_proxy_multiple_sessions_independent)
 TEST(test_proxy_session_stores_full_five_tuple)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 10);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
 	/* Set a complete 5-tuple */
@@ -189,15 +188,15 @@ TEST(test_proxy_session_stores_full_five_tuple)
 TEST(test_proxy_session_bidirectional_counters)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 10);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
 	/* LAN→WAN direction */
@@ -240,8 +239,8 @@ TEST(test_wan_socket_setup_with_scps_tp)
 	struct ipacc_ctx ctx;
 
 	memset(&ctx, 0, sizeof(ctx));
-	ctx.cfg.pacing.wan_bandwidth_bps = 100000000;
-	ctx.cfg.pacing.wan_rtt_ms = 500;
+	ctx.cfg.qdisc.wan_bandwidth_bps = 100000000;
+	ctx.cfg.qdisc.wan_rtt_ms = 500;
 	strncpy(ctx.cfg.tcp.cc_algo, "bbr", sizeof(ctx.cfg.tcp.cc_algo) - 1);
 	ctx.cfg.tcp.keepalive_idle = 60;
 	ctx.cfg.tcp.keepalive_intvl = 10;
@@ -263,8 +262,8 @@ TEST(test_wan_socket_setup_no_scps_tp)
 	struct ipacc_ctx ctx;
 
 	memset(&ctx, 0, sizeof(ctx));
-	ctx.cfg.pacing.wan_bandwidth_bps = 100000000;
-	ctx.cfg.pacing.wan_rtt_ms = 500;
+	ctx.cfg.qdisc.wan_bandwidth_bps = 100000000;
+	ctx.cfg.qdisc.wan_rtt_ms = 500;
 	strncpy(ctx.cfg.tcp.cc_algo, "bbr", sizeof(ctx.cfg.tcp.cc_algo) - 1);
 	ctx.cfg.tcp.keepalive_idle = 60;
 	ctx.cfg.tcp.keepalive_intvl = 10;
@@ -283,15 +282,15 @@ TEST(test_wan_socket_setup_no_scps_tp)
 TEST(test_proxy_session_role_gw1)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 10);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
 	sess->role = ACCEPT_ON_LAN;
@@ -304,15 +303,15 @@ TEST(test_proxy_session_role_gw1)
 TEST(test_proxy_session_role_gw2)
 {
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 10);
 
-	struct ipacc_session *sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *sess = session_alloc(&reg, &qdisc);
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
 	sess->role = ACCEPT_ON_WAN;

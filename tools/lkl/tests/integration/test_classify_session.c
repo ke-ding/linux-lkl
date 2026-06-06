@@ -17,7 +17,7 @@
 #include "test_common.h"
 #include "classify.h"
 #include "session.h"
-#include "pacing.h"
+/* pacing.h removed — qdisc handles rate control in-kernel; config.h included via session.h */
 
 /* Reset mock time */
 static void reset_test_time(void)
@@ -38,7 +38,7 @@ TEST(test_classify_syn_to_session_insert_lookup)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -110,7 +110,7 @@ TEST(test_classify_tcp_ack_to_session_lookup)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -170,7 +170,7 @@ TEST(test_classify_non_tcp_bypasses_session)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -253,7 +253,7 @@ TEST(test_classify_vlan_syn_to_session)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -334,7 +334,7 @@ TEST(test_classify_multiple_syns_independent_sessions)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -409,7 +409,7 @@ TEST(test_session_cache_coherence_with_interleaved_access)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;

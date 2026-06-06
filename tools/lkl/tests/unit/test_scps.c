@@ -144,21 +144,21 @@ TEST(test_scps_tp_lan_socket_role_identification)
 	 * for SCPS-TP option injection decisions.
 	 */
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc qdisc;
 
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	session_registry_init(&reg, 10);
 
 	/* GW1 LAN session (should NOT have SCPS-TP) */
-	struct ipacc_session *lan_sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *lan_sess = session_alloc(&reg, &qdisc);
 	lan_sess->role = ACCEPT_ON_LAN;
 	lan_sess->lan_fd = 100;  /* LAN-side fd */
 
 	/* GW1 WAN session (should have SCPS-TP if enabled) */
-	struct ipacc_session *wan_sess = session_alloc(&reg, &rate_cfg);
+	struct ipacc_session *wan_sess = session_alloc(&reg, &qdisc);
 	wan_sess->role = ACCEPT_ON_LAN;
 	wan_sess->wan_fd = 200;  /* WAN-side fd */
 

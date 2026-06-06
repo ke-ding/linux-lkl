@@ -58,12 +58,12 @@ TEST(test_config_defaults_scps_tp)
 	ASSERT_EQ(cfg.tcp.scps_tp, 1, "default scps_tp should be enabled");
 }
 
-TEST(test_config_defaults_pacing)
+TEST(test_config_defaults_qdisc)
 {
 	/*
-	 * Given: no pacing-specific configuration specified
+	 * Given: no qdisc-specific configuration specified
 	 * When: ipacc_cfg_parse is called with minimal args
-	 * Then: pacing defaults are correct
+	 * Then: qdisc defaults are correct
 	 */
 	struct ipacc_cfg cfg;
 	char *argv[] = { "ipacc-ng", "--test-mode",
@@ -73,12 +73,9 @@ TEST(test_config_defaults_pacing)
 
 	ipacc_cfg_parse(&cfg, argc, argv);
 
-	ASSERT_EQ(cfg.pacing.enabled, 1, "default pacing should be enabled");
-	ASSERT_EQ(cfg.pacing.pacing_burst, 0,
-		  "default pacing_burst should be 0 (auto)");
-	ASSERT_EQ(cfg.pacing.queue_factor, 0,
-		  "default queue_factor should be 0 (auto)");
-	ASSERT_EQ(cfg.pacing.max_non_tcp_pct, 10,
+	ASSERT_EQ(cfg.qdisc.pacing_burst, 131072,
+		  "default pacing_burst should be 131072 (128KB)");
+	ASSERT_EQ(cfg.qdisc.max_non_tcp_pct, 10,
 		  "default max_non_tcp_pct should be 10");
 }
 
@@ -109,9 +106,7 @@ TEST(test_config_full_command_line_parsing)
 		"--lkl-memory", "128",
 		"--scps-tp", "0",
 		"--pacing-burst", "100000",
-		"--queue-factor", "4",
 		"--max-non-tcp-pct", "20",
-		"--disable-pacing",
 		"--log-level", "debug",
 		"--log-file", "/tmp/test.log",
 		NULL
@@ -123,8 +118,8 @@ TEST(test_config_full_command_line_parsing)
 
 	ASSERT_STREQ(cfg.net.lan_ifname, "eth0", "lan_ifname mismatch");
 	ASSERT_STREQ(cfg.net.wan_ifname, "eth1", "wan_ifname mismatch");
-	ASSERT_EQ(cfg.pacing.wan_bandwidth_bps, 100000000ULL, "wan_bandwidth_bps should be 100M");
-	ASSERT_EQ(cfg.pacing.wan_rtt_ms, 500, "wan_rtt_ms mismatch");
+	ASSERT_EQ(cfg.qdisc.wan_bandwidth_bps, 100000000ULL, "wan_bandwidth_bps should be 100M");
+	ASSERT_EQ(cfg.qdisc.wan_rtt_ms, 500, "wan_rtt_ms mismatch");
 	ASSERT_EQ(cfg.tcp.max_sessions, 4096, "max_sessions mismatch");
 	ASSERT_STREQ(cfg.tcp.cc_algo, "cubic", "cc_algo mismatch");
 	ASSERT_EQ(cfg.tcp.connect_timeout_ms, 15000, "connect_timeout mismatch");
@@ -133,9 +128,7 @@ TEST(test_config_full_command_line_parsing)
 	ASSERT_EQ(cfg.net.io_mode, 1, "io_mode should be rawsock (1)");
 	ASSERT_EQ(cfg.lkl_memory_mb, 128ULL, "lkl_memory mismatch");
 	ASSERT_EQ(cfg.tcp.scps_tp, 0, "scps_tp should be disabled");
-	ASSERT_EQ(cfg.pacing.queue_factor, 4, "queue_factor mismatch");
-	ASSERT_EQ(cfg.pacing.max_non_tcp_pct, 20, "max_non_tcp_pct mismatch");
-	ASSERT_EQ(cfg.pacing.enabled, 0, "pacing should be disabled via --disable-pacing");
+	ASSERT_EQ(cfg.qdisc.max_non_tcp_pct, 20, "max_non_tcp_pct mismatch");
 	ASSERT_EQ(cfg.log.level, LOG_DEBUG, "log_level should be DEBUG");
 }
 
@@ -152,7 +145,7 @@ TEST(test_config_missing_wan_bandwidth_rejected)
 	 */
 	struct ipacc_cfg cfg;
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.pacing.wan_rtt_ms = 500;
+	cfg.qdisc.wan_rtt_ms = 500;
 	cfg.tcp.max_sessions = 10;
 
 	/* wan_bandwidth_bps = 0 */
@@ -164,7 +157,7 @@ TEST(test_config_missing_wan_rtt_rejected)
 {
 	struct ipacc_cfg cfg;
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.pacing.wan_bandwidth_bps = 100000000;
+	cfg.qdisc.wan_bandwidth_bps = 100000000;
 	cfg.tcp.max_sessions = 10;
 	/* wan_rtt_ms = 0 */
 
@@ -176,8 +169,8 @@ TEST(test_config_missing_lan_rejected_non_test)
 {
 	struct ipacc_cfg cfg;
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.pacing.wan_bandwidth_bps = 100000000;
-	cfg.pacing.wan_rtt_ms = 500;
+	cfg.qdisc.wan_bandwidth_bps = 100000000;
+	cfg.qdisc.wan_rtt_ms = 500;
 	cfg.tcp.max_sessions = 10;
 	cfg.test_mode = 0; /* not test mode */
 	cfg.net.lan_ifname[0] = '\0';
@@ -190,8 +183,8 @@ TEST(test_config_lan_wan_same_rejected)
 {
 	struct ipacc_cfg cfg;
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.pacing.wan_bandwidth_bps = 100000000;
-	cfg.pacing.wan_rtt_ms = 500;
+	cfg.qdisc.wan_bandwidth_bps = 100000000;
+	cfg.qdisc.wan_rtt_ms = 500;
 	cfg.tcp.max_sessions = 10;
 	strcpy(cfg.net.lan_ifname, "eth0");
 	strcpy(cfg.net.wan_ifname, "eth0");
@@ -248,8 +241,8 @@ TEST(test_config_wan_bandwidth_zero_rejected)
 {
 	struct ipacc_cfg cfg;
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.pacing.wan_bandwidth_bps = 0;
-	cfg.pacing.wan_rtt_ms = 500;
+	cfg.qdisc.wan_bandwidth_bps = 0;
+	cfg.qdisc.wan_rtt_ms = 500;
 	cfg.tcp.max_sessions = 10;
 
 	int ret = ipacc_cfg_validate(&cfg);
@@ -260,8 +253,8 @@ TEST(test_config_wan_rtt_negative_rejected)
 {
 	struct ipacc_cfg cfg;
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.pacing.wan_bandwidth_bps = 100000000;
-	cfg.pacing.wan_rtt_ms = -500;
+	cfg.qdisc.wan_bandwidth_bps = 100000000;
+	cfg.qdisc.wan_rtt_ms = -500;
 	cfg.tcp.max_sessions = 10;
 
 	int ret = ipacc_cfg_validate(&cfg);
@@ -272,8 +265,8 @@ TEST(test_config_wan_rtt_too_high_rejected)
 {
 	struct ipacc_cfg cfg;
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.pacing.wan_bandwidth_bps = 100000000;
-	cfg.pacing.wan_rtt_ms = 20000;
+	cfg.qdisc.wan_bandwidth_bps = 100000000;
+	cfg.qdisc.wan_rtt_ms = 20000;
 	cfg.tcp.max_sessions = 10;
 
 	int ret = ipacc_cfg_validate(&cfg);
@@ -284,8 +277,8 @@ TEST(test_config_max_sessions_zero_rejected)
 {
 	struct ipacc_cfg cfg;
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.pacing.wan_bandwidth_bps = 100000000;
-	cfg.pacing.wan_rtt_ms = 500;
+	cfg.qdisc.wan_bandwidth_bps = 100000000;
+	cfg.qdisc.wan_rtt_ms = 500;
 	cfg.tcp.max_sessions = 0;
 
 	int ret = ipacc_cfg_validate(&cfg);
@@ -296,8 +289,8 @@ TEST(test_config_max_sessions_negative_rejected)
 {
 	struct ipacc_cfg cfg;
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.pacing.wan_bandwidth_bps = 100000000;
-	cfg.pacing.wan_rtt_ms = 500;
+	cfg.qdisc.wan_bandwidth_bps = 100000000;
+	cfg.qdisc.wan_rtt_ms = 500;
 	cfg.tcp.max_sessions = -1;
 
 	int ret = ipacc_cfg_validate(&cfg);
@@ -310,10 +303,10 @@ TEST(test_config_max_non_tcp_pct_out_of_range_rejected)
 {
 	struct ipacc_cfg cfg;
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.pacing.wan_bandwidth_bps = 100000000;
-	cfg.pacing.wan_rtt_ms = 500;
+	cfg.qdisc.wan_bandwidth_bps = 100000000;
+	cfg.qdisc.wan_rtt_ms = 500;
 	cfg.tcp.max_sessions = 10;
-	cfg.pacing.max_non_tcp_pct = 101;
+	cfg.qdisc.max_non_tcp_pct = 101;
 	cfg.tcp.connect_timeout_ms = 10000;
 	cfg.tcp.keepalive_timeout_ms = 120000;
 
@@ -326,8 +319,8 @@ TEST(test_config_connect_timeout_gt_keepalive_rejected)
 {
 	struct ipacc_cfg cfg;
 	memset(&cfg, 0, sizeof(cfg));
-	cfg.pacing.wan_bandwidth_bps = 100000000;
-	cfg.pacing.wan_rtt_ms = 500;
+	cfg.qdisc.wan_bandwidth_bps = 100000000;
+	cfg.qdisc.wan_rtt_ms = 500;
 	cfg.tcp.max_sessions = 10;
 	cfg.tcp.connect_timeout_ms = 200000;
 	cfg.tcp.keepalive_timeout_ms = 100000;
@@ -347,8 +340,8 @@ TEST(test_config_valid_combination_accepted)
 	struct ipacc_cfg cfg;
 	memset(&cfg, 0, sizeof(cfg));
 	cfg.test_mode = 1;
-	cfg.pacing.wan_bandwidth_bps = 100000000;
-	cfg.pacing.wan_rtt_ms = 500;
+	cfg.qdisc.wan_bandwidth_bps = 100000000;
+	cfg.qdisc.wan_rtt_ms = 500;
 	cfg.tcp.max_sessions = 10;
 	cfg.tcp.connect_timeout_ms = 10000;
 	cfg.tcp.keepalive_timeout_ms = 120000;
@@ -385,9 +378,9 @@ TEST(test_config_load_file_basic)
 
 	int ret = ipacc_cfg_load_file(&cfg, tmpfile);
 	ASSERT_EQ(ret, 0, "cfg_load_file should succeed");
-	ASSERT_EQ(cfg.pacing.wan_bandwidth_bps, 200000000ULL,
+	ASSERT_EQ(cfg.qdisc.wan_bandwidth_bps, 200000000ULL,
 		  "config file wan_bandwidth should be 200M");
-	ASSERT_EQ(cfg.pacing.wan_rtt_ms, 800, "config file wan_rtt should be 800");
+	ASSERT_EQ(cfg.qdisc.wan_rtt_ms, 800, "config file wan_rtt should be 800");
 	ASSERT_EQ(cfg.tcp.max_sessions, 1024, "config file max_sessions should be 512");
 	ASSERT_STREQ(cfg.tcp.cc_algo, "cubic", "config file cc_algo should be cubic");
 	ASSERT_EQ(cfg.log.level, LOG_DEBUG, "config file log_level should be DEBUG");
@@ -463,7 +456,7 @@ int main(void)
 
 	/* TC-CFG-003: Defaults */
 	RUN_TEST(test_config_defaults_max_sessions);
-	RUN_TEST(test_config_defaults_pacing);
+	RUN_TEST(test_config_defaults_qdisc);
 	RUN_TEST(test_config_defaults_scps_tp);
 
 	/* TC-CFG-001: Full parsing */

@@ -18,7 +18,7 @@
  */
 #include "test_common.h"
 #include "session.h"
-#include "pacing.h"
+/* pacing.h removed -- qdisc handles rate control in-kernel; config.h included via session.h */
 #include "main.h"
 
 /* Reset mock time */
@@ -40,7 +40,7 @@ TEST(test_session_bdp_buffer_100mbps_500ms)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -81,7 +81,7 @@ TEST(test_session_bdp_buffer_clamped_to_max)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 1000000000ULL;  /* 1 Gbps */
@@ -115,7 +115,7 @@ TEST(test_session_bdp_buffer_clamped_to_min)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 1000000;  /* 1 Mbps */
@@ -150,7 +150,7 @@ TEST(test_session_bdp_varies_with_rtt)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;  /* 100 Mbps */
@@ -224,7 +224,7 @@ TEST(test_session_bdp_varies_with_bandwidth)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_rtt_ms = 500;
@@ -294,7 +294,7 @@ TEST(test_session_bdp_zero_rtt_clamped_to_min)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -323,7 +323,7 @@ TEST(test_session_alloc_respects_max_sessions_with_rate_cfg)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;
@@ -387,7 +387,7 @@ TEST(test_session_stats_from_rate_driven_allocation)
 	reset_test_time();
 
 	struct session_registry reg;
-	struct pacing_cfg rate_cfg;
+	struct ipacc_cfg_qdisc rate_cfg;
 
 	memset(&rate_cfg, 0, sizeof(rate_cfg));
 	rate_cfg.wan_bandwidth_bps = 100000000;

@@ -371,13 +371,16 @@ def main():
     parser.add_argument("--rtt", type=int, default=800, help="WAN RTT (ms)")
     parser.add_argument("--loss", type=float, default=0.0, help="WAN loss (pct)")
     parser.add_argument("--jitter", type=int, default=0, help="WAN jitter (ms)")
-    parser.add_argument("--no-pacing", action="store_true", help="Disable pacing in gateways")
+    parser.add_argument("--no-pacing", action="store_true",
+                        help="[DEPRECATED] Pacing is now always on (kernel HTB+FQ qdisc)")
     parser.add_argument("--cc", type=str, default="bbr", help="Congestion control algorithm (default: bbr)")
     args = parser.parse_args()
 
     extra_gw_args = []
     if args.no_pacing:
-        extra_gw_args.append("--disable-pacing")
+        print("WARNING: --no-pacing is deprecated and ignored. "
+              "Pacing is now always-on via kernel HTB+FQ qdisc.",
+              file=sys.stderr)
     extra_gw_args += ["--cc-algo", args.cc]
 
     header(f"Performance Test: RTT={args.rtt}ms, BW={args.bw}Mbps, "

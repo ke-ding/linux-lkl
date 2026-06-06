@@ -12,25 +12,10 @@
 #include "stats.h"
 #include "main.h"
 #include "session.h"
-#include "pacing.h"
-#include "netio.h"
 
 /* ================================================================
  * Test context setup with known statistics
  * ================================================================ */
-
-static struct ipacc_netio_ops mock_netio_ops;
-static struct ipacc_netio mock_wan_nio = {
-	.ops = &mock_netio_ops,
-	.tx_lock = NULL,
-};
-
-static int mock_tx(struct ipacc_netio *nio, const void *pkt, int len)
-{
-	(void)nio;
-	(void)pkt;
-	return len; /* Success, no-op */
-}
 
 static struct ipacc_ctx *setup_stats_ctx(void)
 {
@@ -38,17 +23,6 @@ static struct ipacc_ctx *setup_stats_ctx(void)
 
 	/* Initialize session registry */
 	session_registry_init(&ctx->sessions, 100);
-
-	/* Initialize pacing with mock WAN netio */
-	mock_netio_ops.tx = mock_tx;
-	mock_wan_nio.tx_lock = mock_mutex_alloc(0);
-
-	struct pacing_cfg pacing_cfg;
-	memset(&pacing_cfg, 0, sizeof(pacing_cfg));
-	pacing_cfg.wan_bandwidth_bps = 100000000;
-	pacing_cfg.wan_rtt_ms = 500;
-
-	pacing_init(&ctx->pacing, &pacing_cfg, &mock_wan_nio);
 
 	return ctx;
 }
@@ -70,7 +44,6 @@ static void teardown_stats_ctx(struct ipacc_ctx *ctx)
 	lkl_mutex_unlock(ctx->sessions.lock);
 
 	session_registry_destroy(&ctx->sessions);
-	pacing_destroy(&ctx->pacing);
 	free(ctx);
 }
 
@@ -95,15 +68,15 @@ TEST(test_stats_dump_with_active_sessions)
 {
 	struct ipacc_ctx *ctx = setup_stats_ctx();
 
-	struct pacing_cfg pacing_cfg;
-	memset(&pacing_cfg, 0, sizeof(pacing_cfg));
-	pacing_cfg.wan_bandwidth_bps = 100000000;
-	pacing_cfg.wan_rtt_ms = 500;
+	struct ipacc_cfg_qdisc qdisc;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	/* Create some sessions */
-	struct ipacc_session *s1 = session_alloc(&ctx->sessions, &pacing_cfg);
-	struct ipacc_session *s2 = session_alloc(&ctx->sessions, &pacing_cfg);
-	struct ipacc_session *s3 = session_alloc(&ctx->sessions, &pacing_cfg);
+	struct ipacc_session *s1 = session_alloc(&ctx->sessions, &qdisc);
+	struct ipacc_session *s2 = session_alloc(&ctx->sessions, &qdisc);
+	struct ipacc_session *s3 = session_alloc(&ctx->sessions, &qdisc);
 
 	ASSERT_NOT_NULL(s1, "s1 should be allocated");
 	ASSERT_NOT_NULL(s2, "s2 should be allocated");
@@ -140,15 +113,15 @@ TEST(test_stats_session_counters_accurate)
 	 */
 	struct ipacc_ctx *ctx = setup_stats_ctx();
 
-	struct pacing_cfg pacing_cfg;
-	memset(&pacing_cfg, 0, sizeof(pacing_cfg));
-	pacing_cfg.wan_bandwidth_bps = 100000000;
-	pacing_cfg.wan_rtt_ms = 500;
+	struct ipacc_cfg_qdisc qdisc;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
 	/* Create 5 sessions */
 	struct ipacc_session *sessions[5];
 	for (int i = 0; i < 5; i++) {
-		sessions[i] = session_alloc(&ctx->sessions, &pacing_cfg);
+		sessions[i] = session_alloc(&ctx->sessions, &qdisc);
 		ASSERT_NOT_NULL(sessions[i], "session should be allocatable");
 	}
 
@@ -182,12 +155,12 @@ TEST(test_stats_bytes_counters_per_session)
 	 */
 	struct ipacc_ctx *ctx = setup_stats_ctx();
 
-	struct pacing_cfg pacing_cfg;
-	memset(&pacing_cfg, 0, sizeof(pacing_cfg));
-	pacing_cfg.wan_bandwidth_bps = 100000000;
-	pacing_cfg.wan_rtt_ms = 500;
+	struct ipacc_cfg_qdisc qdisc;
+	memset(&qdisc, 0, sizeof(qdisc));
+	qdisc.wan_bandwidth_bps = 100000000;
+	qdisc.wan_rtt_ms = 500;
 
-	struct ipacc_session *sess = session_alloc(&ctx->sessions, &pacing_cfg);
+	struct ipacc_session *sess = session_alloc(&ctx->sessions, &qdisc);
 	ASSERT_NOT_NULL(sess, "session should be allocated");
 
 	/* Simulate data transfer */
@@ -200,26 +173,6 @@ TEST(test_stats_bytes_counters_per_session)
 	ASSERT_EQ(sess->bytes_wan2lan, 524288ULL, "WAN2LAN bytes should be 512KB");
 
 	session_free(&ctx->sessions, sess);
-	teardown_stats_ctx(ctx);
-}
-
-TEST(test_stats_pacing_counters)
-{
-	/*
-	 * Given:  with known sent/dropped counters
-	 * When: checking stats
-	 * Then: counters reflect rate control activity
-	 */
-	struct ipacc_ctx *ctx = setup_stats_ctx();
-
-	/* Initial counters should be zero */
-	ASSERT_EQ(ctx->pacing.stats.pkts_sent_total, 0ULL,
-		  "initial sent pkts should be 0");
-	ASSERT_EQ(ctx->pacing.stats.pkts_dropped, 0ULL,
-		  "initial dropped pkts should be 0");
-	ASSERT_EQ(ctx->pacing.stats.bytes_queued_max, 0ULL,
-		  "initial max q depth should be 0");
-
 	teardown_stats_ctx(ctx);
 }
 
@@ -305,7 +258,6 @@ int main(void)
 	/* TC-STAT-002: Stats accuracy */
 	RUN_TEST(test_stats_session_counters_accurate);
 	RUN_TEST(test_stats_bytes_counters_per_session);
-	RUN_TEST(test_stats_pacing_counters);
 	RUN_TEST(test_stats_scps_tp_counters);
 
 	/* Struct validation */
