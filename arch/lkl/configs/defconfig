@@ -259,7 +259,7 @@ CONFIG_NET=y
 #
 # Networking options
 #
-# CONFIG_PACKET is not set
+CONFIG_PACKET=y
 # CONFIG_UNIX is not set
 # CONFIG_TLS is not set
 # CONFIG_XFRM_USER is not set
@@ -326,7 +326,11 @@ CONFIG_DEFAULT_TCP_CONG="bbr"
 # CONFIG_LAPB is not set
 # CONFIG_PHONET is not set
 # CONFIG_IEEE802154 is not set
-# CONFIG_NET_SCHED is not set
+CONFIG_NET_SCHED=y
+CONFIG_NET_SCH_HTB=y
+CONFIG_NET_SCH_FQ=y
+CONFIG_NET_CLS=y
+CONFIG_NET_CLS_FLOWER=y
 # CONFIG_DCB is not set
 # CONFIG_BATMAN_ADV is not set
 # CONFIG_OPENVSWITCH is not set
