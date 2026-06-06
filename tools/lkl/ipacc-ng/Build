@@ -1,5 +1,5 @@
 ipacc-ng-y := main.o netio.o classify.o lkl_proxy.o ipmac.o \
-              session.o tcp_hook.o pacing.o config.o stats.o log.o
+              session.o tcp_hook.o config.o stats.o log.o
 ipacc-ng-$(LKL_HOST_CONFIG_NETMAP) += netio_netmap.o
 ipacc-ng-$(LKL_HOST_CONFIG_RAWSOCK) += netio_rawsock.o
 ipacc-ng-$(LKL_HOST_CONFIG_IPACC_TEST_MODE) += netio_fd.o

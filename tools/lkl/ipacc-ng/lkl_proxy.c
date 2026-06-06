@@ -120,8 +120,8 @@ int wan_socket_setup(int fd, struct ipacc_ctx *ctx)
 	}
 
 	/* 2. Calculate BDP */
-	bdp = BDP_BYTES(ctx->cfg.pacing.wan_bandwidth_bps,
-			ctx->cfg.pacing.wan_rtt_ms);
+	bdp = BDP_BYTES(ctx->cfg.qdisc.wan_bandwidth_bps,
+			ctx->cfg.qdisc.wan_rtt_ms);
 
 	/* 3. Socket buffer = 2 * BDP, clamped via session.h bounds */
 	{
@@ -446,8 +446,8 @@ int lkl_proxy_init(struct ipacc_ctx *ctx)
 	 * is negotiated correctly during the 3-way handshake.
 	 */
 	{
-		uint64_t bdp = BDP_BYTES(ctx->cfg.pacing.wan_bandwidth_bps,
-					 ctx->cfg.pacing.wan_rtt_ms);
+		uint64_t bdp = BDP_BYTES(ctx->cfg.qdisc.wan_bandwidth_bps,
+					 ctx->cfg.qdisc.wan_rtt_ms);
 		uint64_t tmp = bdp * 2;
 		int rcvbuf;
 
@@ -648,7 +648,7 @@ static int proxy_accept(struct ipacc_ctx *ctx, int listen_fd)
 	}
 
 	/* Allocate session */
-	sess = session_alloc(&ctx->sessions, &ctx->cfg.pacing);
+	sess = session_alloc(&ctx->sessions, &ctx->cfg.qdisc);
 	if (!sess) {
 		ipacc_log(LOG_WARN, "session_alloc failed (max=%d count=%d)",
 			  ctx->sessions.max_sessions, ctx->sessions.count);

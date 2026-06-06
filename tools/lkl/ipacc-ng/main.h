@@ -6,7 +6,6 @@
 #include "netio.h"
 #include "session.h"
 #include "ipmac.h"
-#include "pacing.h"
 #include "stats.h"
 
 #define IPACC_MAX_SESSIONS_DEFAULT  4096
@@ -34,7 +33,6 @@ struct ipacc_sig {
 #define ERR_LKL_SOCKET     -8
 #define ERR_SESSION_FULL   -9
 #define ERR_TCP_HOOK       -10
-#define ERR_PACING         -11
 #define ERR_MEMORY         -12
 #define ERR_EPOLL          -13
 #define ERR_TEST_SETUP     -14
@@ -65,8 +63,8 @@ struct ipacc_ctx {
 	/* Derived BDP values (computed once in ipacc_init) */
 	uint64_t		 per_socket_buf;
 
-	/* Pacing */
-	struct pacing		 pacing;
+	/* WAN raw socket for non-TCP qdisc */
+	int			 wan_raw_sock;
 
 	/* Statistics */
 	struct ipacc_stats	 stats;

@@ -5,7 +5,7 @@
 #include <lkl_host.h>
 #include "list.h"
 #include "classify.h"
-#include "pacing.h"
+#include "config.h"
 
 /* Convenience wrappers for host mutex ops — used throughout ipacc-ng modules */
 #define lkl_mutex_alloc(rec)	lkl_host_ops.mutex_alloc(rec)
@@ -111,7 +111,7 @@ void session_registry_init(struct session_registry *reg, int max_sessions);
 void session_registry_destroy(struct session_registry *reg);
 
 struct ipacc_session *session_alloc(struct session_registry *reg,
-				    const struct pacing_cfg *pacing_cfg);
+				    const struct ipacc_cfg_qdisc *qdisc);
 void session_free(struct session_registry *reg, struct ipacc_session *sess);
 
 struct ipacc_session *session_lookup_by_fd(struct session_registry *reg,

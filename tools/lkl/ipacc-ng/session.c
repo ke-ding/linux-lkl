@@ -53,7 +53,7 @@ void session_registry_destroy(struct session_registry *reg)
 }
 
 struct ipacc_session *session_alloc(struct session_registry *reg,
-				    const struct pacing_cfg *pacing_cfg)
+				    const struct ipacc_cfg_qdisc *qdisc)
 {
 	struct ipacc_session *sess;
 	uint64_t bdp;
@@ -73,7 +73,7 @@ struct ipacc_session *session_alloc(struct session_registry *reg,
 	/* Compute BDP and derive per-direction buffer size:
 	 * buf_size = clamp(2 * BDP, SESS_BUF_MIN, SESS_BUF_MAX)
 	 */
-	bdp = BDP_BYTES(pacing_cfg->wan_bandwidth_bps, pacing_cfg->wan_rtt_ms);
+	bdp = BDP_BYTES(qdisc->wan_bandwidth_bps, qdisc->wan_rtt_ms);
 	buf_size = (int)clamp_u64(2ULL * bdp, SESS_BUF_MIN, SESS_BUF_MAX);
 
 	sess->buf[DIR_LAN2WAN].data = calloc(1, buf_size);

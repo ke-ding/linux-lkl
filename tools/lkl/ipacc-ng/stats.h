@@ -35,6 +35,9 @@ struct ipacc_stats {
 	uint64_t  wan_sock_write_bytes;
 	uint64_t  wan_sock_write_calls;
 	uint64_t  wan_sock_write_eagain;
+
+	/* Non-TCP forwarding drop counter */
+	uint64_t  non_tcp_tx_drops;
 };
 
 void ipacc_stats_dump(struct ipacc_ctx *ctx);

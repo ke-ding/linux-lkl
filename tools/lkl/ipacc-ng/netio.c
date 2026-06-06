@@ -13,7 +13,7 @@
 #include "classify.h"
 #include "session.h"
 #include "ipmac.h"
-#include "pacing.h"
+/* pacing.h removed -- qdisc handles rate control in-kernel */
 #include "log.h"
 
 /* Backend ops - defined in netio_netmap.c and netio_rawsock.c */
@@ -97,15 +97,10 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 
 	if (info.pkt_type != PKT_TCP) {
 		if (adp->role == NETIO_ROLE_WAN) {
-			if (adp->ctx->cfg.pacing.enabled)
-				pacing_enqueue(&adp->ctx->pacing, frame, frame_len,
-						 PACING_CLASS_NON_TCP);
-			else {
-				int rc = ipacc_netio_tx(adp->ctx->wan_netio,
-						 frame, frame_len);
-				if (rc <= 0)
-					return -1;
-			}
+			int rc = ipacc_netio_tx(adp->ctx->wan_netio,
+				 frame, frame_len);
+			if (rc <= 0)
+				return -1;
 		} else {
 			int rc = ipacc_netio_tx(adp->ctx->lan_netio,
 					 frame, frame_len);
@@ -168,29 +163,12 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 		memcpy(frame + 6, smac, 6);
 	}
 
-	/* Send: WAN side goes through pacing; LAN side direct TX */
+	/* Send: WAN side goes through kernel qdisc; LAN side direct TX */
 	if (adp->role == NETIO_ROLE_WAN) {
-		if (adp->ctx->cfg.pacing.enabled) {
-			/*
-			 * pacing_enqueue takes ownership of the
-			 * frame: it enqueues it for the drain thread
-			 * or drops it on queue full.
-			 * In all cases return NETDEV_TX_OK so LKL
-			 * frees the skb and keeps the TX queue alive.
-			 * Returning -1 on a deliberate drop permanently
-			 * stalls the virtio TX queue — see virtio.c
-			 * virtio_process_queue which breaks but never
-			 * calls virtio_req_complete on error.
-			 */
-			(void)pacing_enqueue(&adp->ctx->pacing,
-					       frame, frame_len,
-					       PACING_CLASS_TCP);
-		} else {
-			int rc = ipacc_netio_tx(adp->ctx->wan_netio,
+		int rc = ipacc_netio_tx(adp->ctx->wan_netio,
 					 frame, frame_len);
-			if (rc <= 0)
-				return -1;
-		}
+		if (rc <= 0)
+			return -1;
 	} else {
 		int rc = ipacc_netio_tx(adp->ctx->lan_netio, frame, frame_len);
 		if (rc <= 0)
@@ -297,26 +275,29 @@ static int adapter_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 		return 0;
 	}
 
-	/* Non-TCP: forward directly, bypass LKL entirely.
-	 * ARP also falls through here; interfaces are IFF_NOARP
-	 * so the kernel does not need neighbour resolution. */
+	/* Non-TCP:
+	 *   LAN->WAN: send via AF_PACKET raw socket -> LKL dev_queue_xmit
+	 *             -> HTB+FQ qdisc (paced & rate-limited)
+	 *   WAN->LAN: direct TX (LAN side not paced) */
 	if (adp->role == NETIO_ROLE_LAN) {
-		/* LAN -> WAN: pass through pacing if enabled */
-		if (adp->ctx->cfg.pacing.enabled) {
-			int rc = pacing_enqueue(&adp->ctx->pacing, pkt, pkt_len,
-						  PACING_CLASS_NON_TCP);
-			if (rc == 0)
-				adp->ctx->stats.bytes_non_tcp_lan2wan += pkt_len;
-		} else {
-			int rc = ipacc_netio_tx(adp->ctx->wan_netio, pkt, pkt_len);
-			if (rc >= 0)
-				adp->ctx->stats.bytes_non_tcp_lan2wan += pkt_len;
-		}
+		/* Guard: raw socket may not be ready during startup */
+		if (adp->ctx->wan_raw_sock < 0)
+			return 0;
+
+		/* Forward through LKL kernel qdisc for pacing */
+		int ret = lkl_sys_sendto(adp->ctx->wan_raw_sock, pkt,
+					 pkt_len, 0, NULL, 0);
+		if (ret >= 0)
+			adp->ctx->stats.bytes_non_tcp_lan2wan += pkt_len;
+		else
+			adp->ctx->stats.non_tcp_tx_drops++;
 	} else {
 		/* WAN -> LAN: direct TX */
 		int rc = ipacc_netio_tx(adp->ctx->lan_netio, pkt, pkt_len);
 		if (rc >= 0)
 			adp->ctx->stats.bytes_non_tcp_wan2lan += pkt_len;
+		else
+			adp->ctx->stats.non_tcp_tx_drops++;
 	}
 
 	return 0;  /* Non-TCP not injected into LKL */

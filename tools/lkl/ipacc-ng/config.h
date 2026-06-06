@@ -3,7 +3,6 @@
 
 #include <stdint.h>
 #include <lkl_autoconf.h>
-#include "pacing.h"
 
 struct ipacc_cfg_log {
 	int   level;
@@ -31,11 +30,22 @@ struct ipacc_cfg_tcp {
 	int	scps_tp;
 };
 
+/*
+ * qdisc configuration for kernel-side HTB+FQ pacing.
+ * Replaces the old pacing module.
+ */
+struct ipacc_cfg_qdisc {
+	int		max_non_tcp_pct;	/* default 10 */
+	int		pacing_burst;		/* HTB burst = downstream buffer (bytes), default 131072 (128KB) */
+	uint64_t	wan_bandwidth_bps;
+	int		wan_rtt_ms;
+};
+
 struct ipacc_cfg {
 	struct ipacc_cfg_log	log;
 	struct ipacc_cfg_net	net;
 	struct ipacc_cfg_tcp	tcp;
-	struct pacing_cfg	pacing;
+	struct ipacc_cfg_qdisc	qdisc;
 	uint64_t		lkl_memory_mb;
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	int			test_mode;
@@ -43,6 +53,10 @@ struct ipacc_cfg {
 #endif
 	char			config_file[256];
 };
+
+/* BDP in bytes: (bandwidth_bps * rtt_ms) / 8000 */
+#define BDP_BYTES(bw_bps, rtt_ms) \
+	(((uint64_t)(bw_bps) * (uint64_t)(rtt_ms)) / 8000ULL)
 
 int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv);
 int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path);

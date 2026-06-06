@@ -15,7 +15,25 @@
 #include "session.h"
 #include "tcp_hook.h"
 #include "lkl_proxy.h"
-#include "pacing.h"
+#include <lkl/linux/netlink.h>
+#include <lkl/linux/rtnetlink.h>
+#include <lkl/linux/pkt_sched.h>
+#include <lkl/linux/if_ether.h>
+
+/*
+ * Local definition of AF_PACKET socket address.
+ * This mirrors struct sockaddr_ll from linux/if_packet.h
+ * which is not exported by the LKL userspace headers.
+ */
+struct lkl_sockaddr_ll {
+	unsigned short  sll_family;
+	unsigned short  sll_protocol;
+	int		    sll_ifindex;
+	unsigned short  sll_hatype;
+	unsigned char   sll_pkttype;
+	unsigned char   sll_halen;
+	unsigned char   sll_addr[8];
+};
 
 struct ipacc_ctx *g_ctx;
 
@@ -60,6 +78,169 @@ static int ipacc_sig_init(void)
 	return 0;
 }
 
+/*
+ * qdisc_setup - Configure HTB+FQ qdisc on the WAN netdev.
+ *
+ * Hierarchy:
+ *   root (1:0)  htb   rate=WAN_bw  burst=pacing_burst
+ *     class 1:1  TCP     prio 0  rate=(100-N)%  ceil=100%  -> FQ
+ *     class 1:2  non-TCP prio 1  rate=N%       ceil=100%  -> FQ
+ *
+ * cls_flower: ip_proto==6 -> class 1:1.  Unmatched -> default class 1:2.
+ */
+static int qdisc_setup(struct ipacc_ctx *ctx)
+{
+	int ifindex;
+	uint64_t wan_bps, tcp_rate, non_tcp_rate, burst, non_tcp_burst;
+	int non_tcp_pct, ret;
+
+	ifindex = lkl_netdev_get_ifindex(ctx->wan_nd_id);
+	if (ifindex < 0) {
+		ipacc_log(LOG_ERR, "qdisc: failed to get WAN ifindex");
+		return -1;
+	}
+
+	wan_bps = ctx->cfg.qdisc.wan_bandwidth_bps;
+	non_tcp_pct = ctx->cfg.qdisc.max_non_tcp_pct;
+	if (non_tcp_pct < 0 || non_tcp_pct > 100)
+		non_tcp_pct = 10;
+
+	tcp_rate     = wan_bps * (uint64_t)(100 - non_tcp_pct) / 100ULL;
+	non_tcp_rate = wan_bps * (uint64_t)non_tcp_pct / 100ULL;
+
+	burst = (uint64_t)ctx->cfg.qdisc.pacing_burst;
+	if (burst <= 0)
+		burst = 131072;
+	non_tcp_burst = burst * (uint64_t)non_tcp_pct / 100ULL;
+	if (non_tcp_burst < 1600)
+		non_tcp_burst = 1600;
+
+	/* 1. HTB root qdisc with rate/burst via netlink */
+		{
+			struct {
+				struct lkl_nlmsghdr n;
+				struct lkl_tcmsg tc;
+				char buf[512];
+			} req;
+			int fd = -1;
+
+			memset(&req, 0, sizeof(req));
+			req.n.nlmsg_len = LKL_NLMSG_LENGTH(sizeof(struct lkl_tcmsg));
+			req.n.nlmsg_flags = LKL_NLM_F_REQUEST |
+					    LKL_NLM_F_CREATE | LKL_NLM_F_EXCL;
+			req.n.nlmsg_type = LKL_RTM_NEWQDISC;
+			req.tc.tcm_family = LKL_AF_UNSPEC;
+			req.tc.tcm_ifindex = ifindex;
+			req.tc.tcm_parent = LKL_TC_H_ROOT;
+				req.tc.tcm_handle = LKL_TC_H_MAKE(1 << 16, 0);
+
+			lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_KIND, "htb", 4);
+			{
+				struct lkl_tc_htb_glob glob = {
+					.version = 3,
+					.rate2quantum = 10,
+					.defcls = LKL_TC_H_MAKE(1 << 16, 2),
+				};
+				struct lkl_rtattr *rta;
+				unsigned char *opt_start;
+
+				opt_start = (unsigned char *)&req.n +
+					LKL_NLMSG_ALIGN(req.n.nlmsg_len);
+				ret = lkl_addattr_l(&req.n, sizeof(req),
+						LKL_TCA_OPTIONS, NULL, 0);
+				if (ret < 0)
+					goto htb_fail;
+				ret = lkl_addattr_l(&req.n, sizeof(req),
+						LKL_TCA_HTB_INIT, &glob,
+						sizeof(glob));
+				if (ret < 0)
+					goto htb_fail;
+				rta = (struct lkl_rtattr *)opt_start;
+				rta->rta_len = (unsigned short)(
+					((unsigned char *)&req.n +
+					 LKL_NLMSG_ALIGN(req.n.nlmsg_len))
+					- opt_start);
+			}
+
+			fd = lkl_netlink_sock(0);
+			if (fd < 0) {
+				ipacc_log(LOG_ERR, "qdisc: HTB root sock failed");
+				return fd;
+			}
+			ret = lkl_rtnl_talk(fd, &req.n);
+			lkl_sys_close(fd);
+			if (ret < 0) {
+				ipacc_log(LOG_ERR, "qdisc: HTB root add failed: %s",
+					  lkl_strerror(ret));
+				return ret;
+			}
+			goto htb_done;
+
+		htb_fail:
+			if (fd >= 0)
+				lkl_sys_close(fd);
+			ipacc_log(LOG_ERR, "qdisc: HTB root options build failed");
+			return -1;
+		htb_done:;
+		}
+
+	/* 2. TCP class 1:1 (prio 0, rate=(100-N)%, ceil=100%) */
+	ret = lkl_htb_class_add(ifindex, LKL_TC_H_MAKE(1 << 16, 0),
+				LKL_TC_H_MAKE(1 << 16, 1),
+				tcp_rate, wan_bps, burst, burst, 0);
+	if (ret < 0) {
+		ipacc_log(LOG_ERR, "qdisc: TCP class add failed: %s",
+			  lkl_strerror(ret));
+		return ret;
+	}
+
+	/* 3. Non-TCP class 1:2 (prio 1, rate=N%, ceil=100%) */
+	ret = lkl_htb_class_add(ifindex, LKL_TC_H_MAKE(1 << 16, 0),
+				LKL_TC_H_MAKE(1 << 16, 2),
+				non_tcp_rate, wan_bps, non_tcp_burst, burst, 1);
+	if (ret < 0) {
+		ipacc_log(LOG_ERR, "qdisc: non-TCP class add failed: %s",
+			  lkl_strerror(ret));
+		return ret;
+	}
+
+	/* 4. FQ leaf qdiscs */
+	ret = lkl_qdisc_add(ifindex, "1:1", "fq");
+	if (ret < 0) {
+		ipacc_log(LOG_ERR, "qdisc: FQ on TCP class failed: %s",
+			  lkl_strerror(ret));
+		return ret;
+	}
+	ret = lkl_qdisc_add(ifindex, "1:2", "fq");
+	if (ret < 0) {
+		ipacc_log(LOG_ERR, "qdisc: FQ on non-TCP class failed: %s",
+			  lkl_strerror(ret));
+		return ret;
+	}
+
+	/* 5. cls_flower: ip_proto==6 -> class 1:1 (best-effort) */
+	ret = lkl_flower_filter_add(ifindex, LKL_TC_H_MAKE(1 << 16, 0),
+				    LKL_TC_H_MAKE(1 << 16, 1), 6);
+	if (ret < 0)
+		ipacc_log(LOG_WARN,
+			  "qdisc: flower filter not available, "
+			  "all traffic goes to default class 1:2: %s",
+			  lkl_strerror(ret));
+
+	/* 6. (defcls set via TCA_HTB_INIT above — no separate message needed) */
+
+	ipacc_log(LOG_INFO,
+		  "qdisc: HTB+FQ pacing on eth%d bw=%llubps tcp=%llubps "
+		  "non_tcp=%llubps burst=%llu pct=%d%%",
+		  ifindex,
+		  (unsigned long long)wan_bps,
+		  (unsigned long long)tcp_rate,
+		  (unsigned long long)non_tcp_rate,
+		  (unsigned long long)burst, non_tcp_pct);
+
+	return 0;
+}
+
 int ipacc_init(struct ipacc_ctx *ctx)
 {
 	char cmdline[256];
@@ -92,8 +273,8 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		char wmem_str[32];
 		FILE *f;
 
-		bdp = BDP_BYTES(ctx->cfg.pacing.wan_bandwidth_bps,
-				ctx->cfg.pacing.wan_rtt_ms);
+		bdp = BDP_BYTES(ctx->cfg.qdisc.wan_bandwidth_bps,
+				ctx->cfg.qdisc.wan_rtt_ms);
 
 		/* per_buf = 2 × BDP for LKL TCP buffer sizing */
 		per_buf = bdp * 2;
@@ -200,14 +381,14 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		int n, initcwnd, ret;
 		char buf[256];
 
-		bdp = BDP_BYTES(ctx->cfg.pacing.wan_bandwidth_bps,
-				ctx->cfg.pacing.wan_rtt_ms);
+		bdp = BDP_BYTES(ctx->cfg.qdisc.wan_bandwidth_bps,
+				ctx->cfg.qdisc.wan_rtt_ms);
 
 		per_buf = ctx->per_socket_buf;  /* pre-computed above */
 		ctx->per_socket_buf = per_buf;
 
 		if (2 * bdp > SESS_BUF_MAX)
-			ipacc_log(LOG_WARN,
+			ipacc_log(LOG_INFO,
 				  "per-socket buffer capped at %lluMB: "
 				  "2*BDP=%.1fMB exceeds limit, "
 				  "single-flow throughput may be limited",
@@ -243,7 +424,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 			  (unsigned long long)ctx->cfg.lkl_memory_mb);
 
 		if (auto_mem_mb > 2048)
-			ipacc_log(LOG_WARN,
+			ipacc_log(LOG_INFO,
 				  "auto-calc kernel memory %lluMB is large; "
 				  "consider reducing --max-tcp-connections or "
 				  "setting --lkl-memory explicitly",
@@ -281,7 +462,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 				lkl_ts.tv_nsec = host_ts.tv_nsec;
 				if (lkl_sys_clock_settime(LKL_CLOCK_REALTIME,
 							  &lkl_ts) < 0)
-					ipacc_log(LOG_WARN,
+					ipacc_log(LOG_INFO,
 						  "failed to set LKL system clock");
 			}
 
@@ -451,30 +632,19 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		}
 
 	}
-
-	/*
-	 * 4. Initialize pacing before creating netdevs.
-	 * Poll threads start as soon as lkl_netdev_add runs;
-	 * pacing must be ready or adapter_rx will dereference
-	 * NULL rc->lock on incoming packets.
-	 */
-	if (ctx->cfg.pacing.enabled) {
-		if (pacing_init(&ctx->pacing, &ctx->cfg.pacing,
-				  ctx->wan_netio) < 0) {
-			ipacc_log(LOG_ERR, "pacing_init failed");
-			goto err_lkl;
-		}
-	}
-
-	/* 5. Create LKL netdevs (creates poll threads, stores nd_id in ctx) */
+	/* 5. Create LKL netdevs (creates poll threads, stores nd_id in ctx).
+	 *    Set wan_raw_sock=-1 BEFORE creating netdevs so any non-TCP
+	 *    packets arriving during startup are safely dropped (the guard
+	 *    in adapter_rx checks wan_raw_sock < 0). */
+	ctx->wan_raw_sock = -1;
 	if (!ipacc_netdev_create(ctx, ctx->lan_netio, NETIO_ROLE_LAN)) {
 		ipacc_log(LOG_ERR, "Failed to create LAN netdev");
-		goto err_pacing;
+		goto err_proxy;
 	}
 
 	if (!ipacc_netdev_create(ctx, ctx->wan_netio, NETIO_ROLE_WAN)) {
 		ipacc_log(LOG_ERR, "Failed to create WAN netdev");
-		goto err_pacing;
+		goto err_proxy;
 	}
 
 	/* 6. Register TCP hooks on both netdevs (skip in forward-only mode) */
@@ -513,8 +683,46 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		goto err_proxy;
 	}
 
+	/* Create AF_PACKET raw socket for non-TCP forwarding through qdisc.
+	 * The protocol must be in network byte order (kernel expects __be16). */
+	{
+		int raw_fd, bind_ret;
+		struct lkl_sockaddr_ll sll;
 
-	/* 9. Mark running */
+		raw_fd = lkl_sys_socket(LKL_AF_PACKET, LKL_SOCK_RAW,
+					htons(LKL_ETH_P_ALL));
+		if (raw_fd < 0) {
+			ipacc_log(LOG_ERR, "raw socket create failed: %s",
+				  lkl_strerror(raw_fd));
+			goto err_proxy;
+		}
+
+		memset(&sll, 0, sizeof(sll));
+		sll.sll_family = LKL_AF_PACKET;
+		sll.sll_protocol = htons(LKL_ETH_P_ALL);
+		sll.sll_ifindex = lkl_netdev_get_ifindex(ctx->wan_nd_id);
+		sll.sll_halen = LKL_ETH_ALEN;
+
+		bind_ret = lkl_sys_bind(raw_fd, (struct lkl_sockaddr *)&sll,
+					sizeof(sll));
+		if (bind_ret < 0) {
+			ipacc_log(LOG_ERR, "raw socket bind failed: %s",
+				  lkl_strerror(bind_ret));
+			lkl_sys_close(raw_fd);
+			ctx->wan_raw_sock = -1;
+			goto err_proxy;
+		}
+
+		ctx->wan_raw_sock = raw_fd;
+	}
+
+	/* 10. Configure HTB+FQ qdisc */
+	if (qdisc_setup(ctx) < 0) {
+		ipacc_log(LOG_ERR, "qdisc_setup failed");
+		goto err_proxy;
+	}
+
+	/* 11. Mark running */
 	ctx->sig.running = 1;
 	ctx->lkl_ready = 1;
 
@@ -523,8 +731,6 @@ int ipacc_init(struct ipacc_ctx *ctx)
 
 err_proxy:
 	lkl_proxy_shutdown(ctx);
-err_pacing:
-	pacing_destroy(&ctx->pacing);
 err_lkl:
 	lkl_sys_halt();
 err_wan_netio:
@@ -540,9 +746,9 @@ err_none:
 void ipacc_run(struct ipacc_ctx *ctx)
 {
 	/*
-	 * Main event loop: only proxy I/O.  WAN pacing runs in
-	 * its own lock-free drain thread (started by pacing_init),
-	 * so the main loop is never blocked by downstream qdisc EAGAIN.
+	 * Main event loop: only proxy I/O.  WAN pacing is handled
+	 * by the kernel HTB+FQ qdisc, so the main loop is never
+	 * blocked by downstream qdisc EAGAIN.
 	 */
 	while (ctx->sig.running) {
 		/* Handle proxy events (accept, relay, timeout) */
@@ -585,20 +791,17 @@ void ipacc_shutdown(struct ipacc_ctx *ctx)
 
 		/* 3. Unregister TCP hooks */
 		tcp_hook_unregister(lan_nd_id, TCP_HOOK_LAN);
-	tcp_hook_unregister(wan_nd_id, TCP_HOOK_WAN);
+		tcp_hook_unregister(wan_nd_id, TCP_HOOK_WAN);
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	}
 #endif
 
-	/*
-	 * 4. Stop the pacing drain thread BEFORE halting LKL.
-	 *    lkl_sys_halt() triggers adapter_free → nio->ops->free(nio)
-	 *    which tears down the netio backend.  If the drain thread is
-	 *    concurrently calling ipacc_netio_tx() on the same netio,
-	 *    that's a use-after-free → SIGSEGV.
-	 */
-	if (ctx->cfg.pacing.enabled)
-		pacing_stop(&ctx->pacing);
+
+	/* 4. Close raw socket used for non-TCP qdisc */
+	if (ctx->wan_raw_sock >= 0) {
+		lkl_sys_close(ctx->wan_raw_sock);
+		ctx->wan_raw_sock = -1;
+	}
 
 	/*
 	 * 5. Halt LKL kernel (triggers poll thread exit + netdev cleanup).
@@ -618,17 +821,11 @@ void ipacc_shutdown(struct ipacc_ctx *ctx)
 	session_registry_destroy(&ctx->sessions);
 	mac_pending_destroy(&ctx->mac_pending);
 
-	/* 7. Destroy pacer (drain queues + free memory) */
-	if (ctx->cfg.pacing.enabled)
-		pacing_destroy(&ctx->pacing);
 
 	/* 8. Destroy netio backends (poll threads already exited) */
 	ipacc_netio_destroy(ctx->wan_netio);
 	ctx->wan_netio = NULL;
 	ipacc_netio_destroy(ctx->lan_netio);
-	ctx->lan_netio = NULL;
-
-	/* 9. Log completion */
 	ipacc_log(LOG_INFO, "shutdown complete");
 }
 
