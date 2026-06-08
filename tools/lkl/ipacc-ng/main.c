@@ -36,6 +36,71 @@ struct lkl_sockaddr_ll {
 	unsigned char   sll_addr[8];
 };
 
+/*
+ * Tuning constants — all sizing values in bytes unless otherwise noted.
+ *
+ * Bandwidth-delay-product (BDP) derived sizing:
+ *   bdp_bytes   = bw_bps * rtt_s
+ *   per_conn_buf= 2 * bdp_bytes   (send + receive window)
+ *
+ * SO_SNDBUF on the WAN AF_PACKET socket follows:
+ *   one_way_bdp = bdp_bytes / 2
+ *   so_sndbuf   = one_way_bdp / 2   (kernel doubles the setsockopt value)
+ *   → effective send queue = one_way_bdp
+ *
+ * ==========================================================================
+ */
+
+/* qdisc HTB -------------------------------------------------------------- */
+#define DEFAULT_PACING_BURST	(128 * 1024)	/* default HTB burst (128 KB),
+						   matches a pacing_burst batch +
+						   MTU-sized frames for both classes */
+#define MIN_NON_TCP_BURST	1600		/* minimum non-TCP burst (bytes),
+						   enough for one jumbo frame */
+#define DEFAULT_NON_TCP_PCT	10		/* default non-TCP bandwidth
+						   guarantee (%) */
+
+/* initcwnd --------------------------------------------------------------- */
+#define MSS			1448		/* effective TCP MSS (1500 - IP -
+					   TCP hdr), used for cwnd→segments */
+#define INITCWND_DIVISOR	16		/* initcwnd = BDP_mss / DIVISOR;
+					   ~4 RTT to fill the pipe with BBR */
+#define MIN_INITCWND		10		/* floor: 10 segments (~14 KB),
+					   enough for IW10 compliance */
+#define MAX_INITCWND		500		/* cap: avoid excessive line-rate
+					   burst on very large BDP links */
+
+/* per-socket buffer bounds ------------------------------------------------ */
+#define MIN_PER_SOCKET_BUF	(256 * 1024)		/* 256 KB floor */
+#define MAX_PER_SOCKET_BUF	(256ULL * 1024 * 1024)	/* 256 MB ceiling */
+
+/* AF_PACKET WAN send buffer ---------------------------------------------- */
+#define MIN_WAN_SNDBUF		(256 * 1024)	/* minimum SO_SNDBUF on the
+						   WAN raw socket; below the
+						   kernel default (~208 KB),
+						   enough for pacing_burst +
+						   headroom */
+
+/* TCP stack sysctl ------------------------------------------------------- */
+#define TCP_RMEM_MIN		4096		/* tcp_rmem[0]: min receive
+						   buffer per socket */
+#define TCP_RMEM_DEFAULT	(128 * 1024)	/* tcp_rmem[1]: default receive
+						   buffer (128 KB), above the
+						   kernel default to absorb
+						   initial cwnd bursts */
+#define TCP_WMEM_MIN		4096		/* tcp_wmem[0]: min send buffer */
+#define TCP_WMEM_DEF_MIN	65536		/* tcp_wmem[1] floor (64 KB),
+						   large enough that LAN-side
+						   accepted sockets are not
+						   send-window-limited */
+#define TCP_LIMIT_OUTPUT_BYTES_MIN (128 * 1024)	/* TSQ per-socket floor (128 KB),
+						   well above MIN_INITCWND×MSS
+						   (~14 KB); matches kernel's
+						   historical default */
+#define TCP_RTO_MIN_US		2000000		/* RTO minimum: 2 seconds,
+						   gives headroom for RTTs up
+						   to ~2 s (LEO satellite) */
+
 struct ipacc_ctx *g_ctx;
 
 void ipacc_sig_handler(int signo)
@@ -279,10 +344,10 @@ int ipacc_init(struct ipacc_ctx *ctx)
 
 		/* per_buf = 2 × BDP for LKL TCP buffer sizing */
 		per_buf = bdp * 2;
-		if (per_buf < 256 * 1024ULL)
-			per_buf = 256 * 1024ULL;
-		if (per_buf > 256ULL * 1024 * 1024)
-			per_buf = 256ULL * 1024 * 1024;
+		if (per_buf < MIN_PER_SOCKET_BUF)
+			per_buf = MIN_PER_SOCKET_BUF;
+		if (per_buf > MAX_PER_SOCKET_BUF)
+			per_buf = MAX_PER_SOCKET_BUF;
 		ctx->per_socket_buf = per_buf;
 
 		/*
@@ -293,8 +358,8 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		 */
 		one_way = bdp / 2;
 		wan_sndbuf = (int)(one_way / 2);
-		if (wan_sndbuf < 256 * 1024)
-			wan_sndbuf = 256 * 1024;
+		if (wan_sndbuf < MIN_WAN_SNDBUF)
+			wan_sndbuf = MIN_WAN_SNDBUF;
 
 		/*
 		 * wmem_max must be >= 2 × SO_SNDBUF for the setsockopt
@@ -361,8 +426,8 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		if (ctx->cfg.net.io_mode == IO_MODE_RAWSOCK &&
 		    ctx->wan_netio->fd >= 0) {
 			int sndbuf = (int)(ctx->per_socket_buf / 8);
-			if (sndbuf < 256 * 1024)
-				sndbuf = 256 * 1024;
+			if (sndbuf < MIN_WAN_SNDBUF)
+				sndbuf = MIN_WAN_SNDBUF;
 			setsockopt(ctx->wan_netio->fd, SOL_SOCKET,
 				   SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 		}
@@ -406,11 +471,11 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		if (ctx->cfg.lkl_memory_mb == 0)
 			ctx->cfg.lkl_memory_mb = auto_mem_mb;
 
-		initcwnd = (int)(bdp / (1448ULL * 16));
-		if (initcwnd < 10)
-			initcwnd = 10;
-		if (initcwnd > 500)
-			initcwnd = 500;
+		initcwnd = (int)(bdp / (MSS * INITCWND_DIVISOR));
+		if (initcwnd < MIN_INITCWND)
+			initcwnd = MIN_INITCWND;
+		if (initcwnd > MAX_INITCWND)
+			initcwnd = MAX_INITCWND;
 
 		ipacc_log(LOG_INFO,
 			  "BDP=%.2fMB per_socket_buf=%.2fMB "
@@ -506,7 +571,8 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		 * to per_buf so that the sender can fill the pipe
 		 * without being window-limited at high RTT.
 		 */
-		snprintf(buf, sizeof(buf), "4096 131072 %llu",
+		snprintf(buf, sizeof(buf), "%u %u %llu",
+			 TCP_RMEM_MIN, TCP_RMEM_DEFAULT,
 			 (unsigned long long)per_buf);
 		ret = lkl_sysctl("net.ipv4.tcp_rmem", buf);
 		if (ret < 0) {
@@ -518,10 +584,11 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		{
 			int wmem_def = (int)(per_buf / 16);
 
-			if (wmem_def < 65536)
-				wmem_def = 65536;
-			snprintf(buf, sizeof(buf), "4096 %d %llu",
-				 wmem_def, (unsigned long long)per_buf);
+			if (wmem_def < TCP_WMEM_DEF_MIN)
+				wmem_def = TCP_WMEM_DEF_MIN;
+			snprintf(buf, sizeof(buf), "%u %d %llu",
+				 TCP_WMEM_MIN, wmem_def,
+				 (unsigned long long)per_buf);
 		}
 		/* Set the default send buffer large enough so that
 		 * sockets that do not explicitly set SO_SNDBUF
@@ -579,10 +646,12 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		 * collapse.  2000 ms provides headroom for RTTs
 		 * commonly seen on long-haul and satellite links.
 		 */
-		ret = lkl_sysctl("net.ipv4.tcp_rto_min_us", "2000000");
+		snprintf(buf, sizeof(buf), "%u", TCP_RTO_MIN_US);
+		ret = lkl_sysctl("net.ipv4.tcp_rto_min_us", buf);
 		if (ret < 0) {
 			ipacc_log(LOG_ERR,
-				  "sysctl net.ipv4.tcp_rto_min_us=2000000 failed (%d)", ret);
+				  "sysctl net.ipv4.tcp_rto_min_us=%s failed (%d)",
+				  buf, ret);
 			goto err_lkl;
 		}
 
