@@ -978,6 +978,17 @@ int lkl_addattr_l(struct lkl_nlmsghdr *n, unsigned int maxlen,
 		  int type, const void *data, int alen);
 
 /**
+ * lkl_htb_root_add - create an HTB root qdisc on an interface.
+ * @ifindex: interface index
+ * @defcls:  default class handle for unclassified traffic
+ *
+ * Equivalent to: tc qdisc add dev <if> root handle 1:0 htb default X:Y
+ *
+ * Returns 0 on success or negative LKL errno.
+ */
+int lkl_htb_root_add(int ifindex, unsigned int defcls);
+
+/**
  * lkl_htb_class_add - add an HTB class
  *
  * @ifindex - interface index

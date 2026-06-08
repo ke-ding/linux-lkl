@@ -147,18 +147,29 @@ static int ipacc_sig_init(void)
 /*
  * qdisc_setup - Configure HTB+FQ qdisc on the WAN netdev.
  *
- * Hierarchy:
- *   root (1:0)  htb   rate=WAN_bw  burst=pacing_burst
- *     class 1:1  TCP     prio 0  rate=(100-N)%  ceil=100%  -> FQ
- *     class 1:2  non-TCP prio 1  rate=N%       ceil=100%  -> FQ
+ * Three-level hierarchy (root qdisc → inner class → leaf classes):
  *
- * cls_flower: ip_proto==6 -> class 1:1.  Unmatched -> default class 1:2.
+ *   root 1:0          htb  default 1:20
+ *     class 1:1       htb  rate=100% ceil=100%        (inner aggregator)
+ *       class 1:10    htb  rate=(100-N)% ceil=100% prio 1  → FQ  (TCP)
+ *       class 1:20    htb  rate=N%       ceil=100% prio 2  → FQ  (non-TCP)
+ *
+ * cls_flower: ip_proto==6 → class 1:10.  Unmatched → default 1:20.
+ *
+ * The inner class 1:1 at 100% line rate allows its children to borrow
+ * from each other: when non-TCP is idle TCP can use the full pipe, and
+ * vice versa.  Prio 1 (TCP) > prio 2 (non-TCP) gives TCP strict
+ * precedence when both classes contend.
  */
 static int qdisc_setup(struct ipacc_ctx *ctx)
 {
 	int ifindex;
-	uint64_t wan_bps, tcp_rate, non_tcp_rate, burst, non_tcp_burst;
+	uint64_t wan_bps, tcp_rate, non_tcp_rate, burst, tcp_burst, non_tcp_burst;
 	int non_tcp_pct, ret;
+	uint32_t root_handle  = LKL_TC_H_MAKE(1 << 16, 0);
+	uint32_t inner_handle = LKL_TC_H_MAKE(1 << 16, 1);
+	uint32_t tcp_handle   = LKL_TC_H_MAKE(1 << 16, 10);
+	uint32_t nontcp_handle = LKL_TC_H_MAKE(1 << 16, 20);
 
 	ifindex = lkl_netdev_get_ifindex(ctx->wan_nd_id);
 	if (ifindex < 0) {
@@ -169,131 +180,82 @@ static int qdisc_setup(struct ipacc_ctx *ctx)
 	wan_bps = ctx->cfg.qdisc.wan_bandwidth_bps;
 	non_tcp_pct = ctx->cfg.qdisc.max_non_tcp_pct;
 	if (non_tcp_pct < 0 || non_tcp_pct > 100)
-		non_tcp_pct = 10;
+		non_tcp_pct = DEFAULT_NON_TCP_PCT;
 
 	tcp_rate     = wan_bps * (uint64_t)(100 - non_tcp_pct) / 100ULL;
 	non_tcp_rate = wan_bps * (uint64_t)non_tcp_pct / 100ULL;
 
 	burst = (uint64_t)ctx->cfg.qdisc.pacing_burst;
 	if (burst <= 0)
-		burst = 131072;
+		burst = DEFAULT_PACING_BURST;
 	non_tcp_burst = burst * (uint64_t)non_tcp_pct / 100ULL;
-	if (non_tcp_burst < 1600)
-		non_tcp_burst = 1600;
+	if (non_tcp_burst < MIN_NON_TCP_BURST)
+		non_tcp_burst = MIN_NON_TCP_BURST;
+	tcp_burst = burst * (uint64_t)(100 - non_tcp_pct) / 100ULL;
+	if (tcp_burst < MIN_NON_TCP_BURST)
+		tcp_burst = MIN_NON_TCP_BURST;
 
-	/* 1. HTB root qdisc with rate/burst via netlink */
-		{
-			struct {
-				struct lkl_nlmsghdr n;
-				struct lkl_tcmsg tc;
-				char buf[512];
-			} req;
-			int fd = -1;
+	/* 1. HTB root qdisc, default → non-TCP class 1:20 */
+	ret = lkl_htb_root_add(ifindex, nontcp_handle);
+	if (ret < 0) {
+		ipacc_log(LOG_ERR, "qdisc: HTB root add failed: %s",
+			  lkl_strerror(ret));
+		return ret;
+	}
 
-			memset(&req, 0, sizeof(req));
-			req.n.nlmsg_len = LKL_NLMSG_LENGTH(sizeof(struct lkl_tcmsg));
-			req.n.nlmsg_flags = LKL_NLM_F_REQUEST |
-					    LKL_NLM_F_CREATE | LKL_NLM_F_EXCL;
-			req.n.nlmsg_type = LKL_RTM_NEWQDISC;
-			req.tc.tcm_family = LKL_AF_UNSPEC;
-			req.tc.tcm_ifindex = ifindex;
-			req.tc.tcm_parent = LKL_TC_H_ROOT;
-				req.tc.tcm_handle = LKL_TC_H_MAKE(1 << 16, 0);
+	/* 2. Inner class 1:1 — 100% line rate aggregator */
+	ret = lkl_htb_class_add(ifindex, root_handle, inner_handle,
+				wan_bps, wan_bps, burst, burst, 0);
+	if (ret < 0) {
+		ipacc_log(LOG_ERR, "qdisc: inner class add failed: %s",
+			  lkl_strerror(ret));
+		return ret;
+	}
 
-			lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_KIND, "htb", 4);
-			{
-				struct lkl_tc_htb_glob glob = {
-					.version = 3,
-					.rate2quantum = 10,
-					.defcls = LKL_TC_H_MAKE(1 << 16, 2),
-				};
-				struct lkl_rtattr *rta;
-				unsigned char *opt_start;
-
-				opt_start = (unsigned char *)&req.n +
-					LKL_NLMSG_ALIGN(req.n.nlmsg_len);
-				ret = lkl_addattr_l(&req.n, sizeof(req),
-						LKL_TCA_OPTIONS, NULL, 0);
-				if (ret < 0)
-					goto htb_fail;
-				ret = lkl_addattr_l(&req.n, sizeof(req),
-						LKL_TCA_HTB_INIT, &glob,
-						sizeof(glob));
-				if (ret < 0)
-					goto htb_fail;
-				rta = (struct lkl_rtattr *)opt_start;
-				rta->rta_len = (unsigned short)(
-					((unsigned char *)&req.n +
-					 LKL_NLMSG_ALIGN(req.n.nlmsg_len))
-					- opt_start);
-			}
-
-			fd = lkl_netlink_sock(0);
-			if (fd < 0) {
-				ipacc_log(LOG_ERR, "qdisc: HTB root sock failed");
-				return fd;
-			}
-			ret = lkl_rtnl_talk(fd, &req.n);
-			lkl_sys_close(fd);
-			if (ret < 0) {
-				ipacc_log(LOG_ERR, "qdisc: HTB root add failed: %s",
-					  lkl_strerror(ret));
-				return ret;
-			}
-			goto htb_done;
-
-		htb_fail:
-			if (fd >= 0)
-				lkl_sys_close(fd);
-			ipacc_log(LOG_ERR, "qdisc: HTB root options build failed");
-			return -1;
-		htb_done:;
-		}
-
-	/* 2. TCP class 1:1 (prio 0, rate=(100-N)%, ceil=100%) */
-	ret = lkl_htb_class_add(ifindex, LKL_TC_H_MAKE(1 << 16, 0),
-				LKL_TC_H_MAKE(1 << 16, 1),
-				tcp_rate, wan_bps, burst, burst, 0);
+	/* 3. TCP leaf class 1:10 — guaranteed (100-N)%, ceil 100%, prio 1 */
+	ret = lkl_htb_class_add(ifindex, inner_handle, tcp_handle,
+				tcp_rate, wan_bps, tcp_burst, burst, 1);
 	if (ret < 0) {
 		ipacc_log(LOG_ERR, "qdisc: TCP class add failed: %s",
 			  lkl_strerror(ret));
 		return ret;
 	}
 
-	/* 3. Non-TCP class 1:2 (prio 1, rate=N%, ceil=100%) */
-	ret = lkl_htb_class_add(ifindex, LKL_TC_H_MAKE(1 << 16, 0),
-				LKL_TC_H_MAKE(1 << 16, 2),
-				non_tcp_rate, wan_bps, non_tcp_burst, burst, 1);
+	/* 4. Non-TCP leaf class 1:20 — guaranteed N%, ceil 100%, prio 2 */
+	ret = lkl_htb_class_add(ifindex, inner_handle, nontcp_handle,
+				non_tcp_rate, wan_bps, non_tcp_burst, burst, 2);
 	if (ret < 0) {
 		ipacc_log(LOG_ERR, "qdisc: non-TCP class add failed: %s",
 			  lkl_strerror(ret));
 		return ret;
 	}
 
-	/* 4. FQ leaf qdiscs */
-	ret = lkl_qdisc_add(ifindex, "1:1", "fq");
+	/* 5. FQ leaf qdiscs on both leaf classes */
+	ret = lkl_qdisc_add(ifindex, "1:a", "fq");   /* minor 10 in hex */
 	if (ret < 0) {
 		ipacc_log(LOG_ERR, "qdisc: FQ on TCP class failed: %s",
 			  lkl_strerror(ret));
 		return ret;
 	}
-	ret = lkl_qdisc_add(ifindex, "1:2", "fq");
+	ret = lkl_qdisc_add(ifindex, "1:14", "fq");  /* minor 20 in hex */
 	if (ret < 0) {
 		ipacc_log(LOG_ERR, "qdisc: FQ on non-TCP class failed: %s",
 			  lkl_strerror(ret));
 		return ret;
 	}
 
-	/* 5. cls_flower: ip_proto==6 -> class 1:1 (best-effort) */
-	ret = lkl_flower_filter_add(ifindex, LKL_TC_H_MAKE(1 << 16, 0),
-				    LKL_TC_H_MAKE(1 << 16, 1), 6);
+	/* 6. cls_flower: ip_proto==6 → TCP class 1:10 */
+	ret = lkl_flower_filter_add(ifindex, root_handle, tcp_handle, 6);
 	if (ret < 0)
 		ipacc_log(LOG_WARN,
-			  "qdisc: flower filter not available, "
-			  "all traffic goes to default class 1:2: %s",
+			  "qdisc: flower filter not available: %s",
 			  lkl_strerror(ret));
 
-	/* 6. (defcls set via TCA_HTB_INIT above — no separate message needed) */
+	/*
+	 * 7. defcls already set to 1:20 via lkl_htb_root_add above.
+	 *    Unclassified (non-TCP) traffic falls through to the
+	 *    non-TCP class automatically.
+	 */
 
 	ipacc_log(LOG_INFO,
 		  "qdisc: HTB+FQ pacing on eth%d bw=%llubps tcp=%llubps "

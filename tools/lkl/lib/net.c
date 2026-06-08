@@ -868,6 +868,63 @@ void lkl_qdisc_parse_add(int ifindex, const char *entries)
 #define LKL_TCA_FLOWER_KEY_ETH_TYPE     8  /* be16, enum value from pkt_cls.h */
 #define LKL_TCA_FLOWER_KEY_IP_PROTO     9  /* u8 */
 
+int lkl_htb_root_add(int ifindex, unsigned int defcls)
+{
+	struct {
+		struct lkl_nlmsghdr n;
+		struct lkl_tcmsg tc;
+		char buf[512];
+	} req = {
+		.n.nlmsg_len = LKL_NLMSG_LENGTH(sizeof(struct lkl_tcmsg)),
+		.n.nlmsg_flags = LKL_NLM_F_REQUEST |
+				 LKL_NLM_F_CREATE | LKL_NLM_F_EXCL,
+		.n.nlmsg_type = LKL_RTM_NEWQDISC,
+		.tc.tcm_family = LKL_AF_UNSPEC,
+		.tc.tcm_ifindex = ifindex,
+		.tc.tcm_parent = LKL_TC_H_ROOT,
+		.tc.tcm_handle = LKL_TC_H_MAKE(1 << 16, 0),
+	};
+	struct lkl_tc_htb_glob glob = {
+		.version = 3,
+		.rate2quantum = 10,
+		.defcls = defcls,
+	};
+	struct lkl_rtattr *tca_opt;
+	int fd, err;
+
+	fd = lkl_netlink_sock(0);
+	if (fd < 0)
+		return fd;
+
+	/* TCA_KIND = "htb" */
+	if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_KIND, "htb", 4)) {
+		lkl_sys_close(fd);
+		return -1;
+	}
+
+	/* Start TCA_OPTIONS nest */
+	tca_opt = (struct lkl_rtattr *)((void *)&req.n +
+					LKL_NLMSG_ALIGN(req.n.nlmsg_len));
+	if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_OPTIONS, NULL, 0)) {
+		lkl_sys_close(fd);
+		return -1;
+	}
+
+	/* TCA_HTB_INIT: global HTB parameters (defcls, version, etc.) */
+	if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_HTB_INIT, &glob,
+			  sizeof(glob))) {
+		lkl_sys_close(fd);
+		return -1;
+	}
+
+	/* Close TCA_OPTIONS nest */
+	tca_opt->rta_len = (void *)&req.n + req.n.nlmsg_len - (void *)tca_opt;
+
+	err = lkl_rtnl_talk(fd, &req.n);
+	lkl_sys_close(fd);
+	return err;
+}
+
 int lkl_htb_class_add(int ifindex, uint32_t parent, uint32_t handle,
 		      uint64_t rate_bps, uint64_t ceil_bps,
 		      uint64_t burst_bytes, uint64_t cburst_bytes,
