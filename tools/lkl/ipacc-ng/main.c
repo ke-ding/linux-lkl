@@ -74,6 +74,11 @@ struct lkl_sockaddr_ll {
 #define MIN_PER_SOCKET_BUF	(256 * 1024)		/* 256 KB floor */
 #define MAX_PER_SOCKET_BUF	(256ULL * 1024 * 1024)	/* 256 MB ceiling */
 
+/* TSQ limit floor: one full-size Ethernet frame + headroom for
+ * encapsulation overhead.  Prevents tcp_limit_output_bytes from
+ * being set below what a single packet requires. */
+#define MIN_TSQ_LIMIT		1600
+
 /* AF_PACKET WAN send buffer ---------------------------------------------- */
 #define MIN_WAN_SNDBUF		(256 * 1024)	/* minimum SO_SNDBUF on the
 						   WAN raw socket; below the
@@ -636,9 +641,15 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		 * build a full window without TSQ artificially
 		 * clamping the output rate.  BBR pacing is the
 		 * primary pacer; TSQ is a safety net.
+		 *
+		 * Floor at MIN_TSQ_LIMIT (one full-size Ethernet
+		 * frame) so the queue always allows at least one
+		 * packet through when BDP is tiny (very low
+		 * bandwidth or ultra-low RTT).
 		 */
 		snprintf(buf, sizeof(buf), "%llu",
-			 (unsigned long long)bdp);
+			 (unsigned long long)(bdp > MIN_TSQ_LIMIT
+					     ? bdp : MIN_TSQ_LIMIT));
 		ret = lkl_sysctl("net.ipv4.tcp_limit_output_bytes", buf);
 		if (ret < 0) {
 			ipacc_log(LOG_ERR,
