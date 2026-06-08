@@ -4,6 +4,7 @@
 #include <signal.h>
 #include <unistd.h>
 #include <time.h>
+#include <arpa/inet.h>
 #include <sys/time.h>
 #include <lkl.h>
 #include <lkl_host.h>
