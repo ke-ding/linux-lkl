@@ -910,12 +910,20 @@ int lkl_htb_class_add(int ifindex, uint32_t parent, uint32_t handle,
 		return -1;
 	}
 
-	/* TCA_HTB_PARMS.
-	 * buffer/cbuffer must be in PSCHED ticks: buffer_ticks =
-	 * burst_bytes * PSCHED_TICKS_PER_SEC / (ceil_rate_bytes_per_sec).
-	 * This matches what iproute2 tc sends.  The kernel converts
-	 * back via PSCHED_TICKS2NS (x << PSCHED_SHIFT, shift=6).
+	/*
+	 * TCA_HTB_PARMS: buffer/cbuffer must be in PSCHED ticks.
+	 *   buffer_ticks = burst_bytes * PSCHED_TICKS_PER_SEC / ceil_Bps
+	 *
+	 * These constants mirror include/net/pkt_sched.h:
+	 *   PSCHED_SHIFT          = 6
+	 *   PSCHED_TICKS2NS(x)    = (x) << PSCHED_SHIFT
+	 *   PSCHED_TICKS_PER_SEC  = NSEC_PER_SEC >> PSCHED_SHIFT
 	 */
+	enum {
+		PSCHED_SHIFT          = 6,
+		PSCHED_TICKS_PER_SEC  = (1000000000U >> PSCHED_SHIFT),
+	};
+
 	memset(&hopt, 0, sizeof(hopt));
 	hopt.rate.rate = (rate_bps + 7) / 8;
 	{
