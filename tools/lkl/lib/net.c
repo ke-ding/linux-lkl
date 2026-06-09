@@ -987,8 +987,10 @@ int lkl_htb_class_add(int ifindex, uint32_t parent, uint32_t handle,
 		uint64_t ceil_Bps = ceil_bps > 0 ? (ceil_bps + 7) / 8 : 1;
 
 		hopt.ceil.rate = (unsigned int)ceil_Bps;
-		hopt.buffer  = (unsigned int)(burst_bytes * 1000000ULL / ceil_Bps);
-		hopt.cbuffer = (unsigned int)(cburst_bytes * 1000000ULL / ceil_Bps);
+		hopt.buffer  = (unsigned int)(burst_bytes *
+				PSCHED_TICKS_PER_SEC / ceil_Bps);
+		hopt.cbuffer = (unsigned int)(cburst_bytes *
+				PSCHED_TICKS_PER_SEC / ceil_Bps);
 		if (hopt.buffer == 0 && burst_bytes > 0)
 			hopt.buffer = 1;
 		if (hopt.cbuffer == 0 && cburst_bytes > 0)
