@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <string.h>
 #include <time.h>
+#include <stdbool.h>
 #include <stdint.h>
 #include <sys/uio.h>
 #include <sys/types.h>
