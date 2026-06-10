@@ -17,6 +17,7 @@
 #include "tcp_hook.h"
 #include "lkl_proxy.h"
 #include "license.h"
+#include "anti_re.h"
 #include <lkl/linux/netlink.h>
 #include <lkl/linux/rtnetlink.h>
 #include <lkl/linux/pkt_sched.h>
@@ -884,6 +885,9 @@ int main(int argc, char **argv)
 		return ERR_MEMORY;
 	}
 
+	/* 1.5 Anti-reverse-engineering early init (before any I/O) */
+	anti_re_early_init();
+
 	/* 2. Parse command line and config file */
 	if (ipacc_cfg_parse(&g_ctx->cfg, argc, argv) < 0) {
 		fprintf(stderr, "ipacc-ng: configuration parse failed\n");
@@ -908,20 +912,38 @@ int main(int argc, char **argv)
 		goto err_exit;
 	}
 
-	/* 6. Verify license (exits on failure) */
-	check_license();
+	/* 6. Verify code integrity before sensitive operations */
+	if (anti_integrity_check() < 0) {
+		ipacc_log(LOG_ERR, "Code integrity check failed");
+		ret = ERR_GENERIC;
+		goto err_exit;
+	}
+	anti_bp_scan();
 
-	/* 7. Initialize all subsystems */
+	/* 7. Verify license (exits on failure) */
+	anti_timing_start();
+	check_license();
+	anti_timing_end(500000); /* 500 ms — single-step would take far longer */
+
+	/* 8. Initialize all subsystems */
 	if (ipacc_init(g_ctx) < 0) {
 		ipacc_log(LOG_ERR, "Initialization failed, exiting");
 		ret = ERR_GENERIC;
 		goto err_exit;
 	}
 
-	/* 8. Run main event loop (blocks until shutdown) */
+	/* 8.5 Re-verify integrity after init (catches post-init tampering) */
+	if (anti_integrity_check() < 0) {
+		ipacc_log(LOG_ERR, "Post-init integrity check failed");
+		ret = ERR_GENERIC;
+		goto err_exit;
+	}
+	anti_bp_scan();
+
+	/* 9. Run main event loop (blocks until shutdown) */
 	ipacc_run(g_ctx);
 
-	/* 9. Clean up and exit */
+	/* 11. Clean up and exit */
 	free(g_ctx);
 	g_ctx = NULL;
 

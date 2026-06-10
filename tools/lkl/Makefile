@@ -46,9 +46,14 @@ $(OUTPUT)Makefile.conf $(OUTPUT)/kernel.config: Makefile.autoconf
 
 include $(OUTPUT)Makefile.conf
 
-export CFLAGS += -I$(OUTPUT)/include -Iinclude -Wall -g -O2 -Wextra \
+export CFLAGS += -I$(OUTPUT)/include -Iinclude -Wall -O2 -Wextra \
 	 -Wno-unused-parameter \
-	 -Wno-missing-field-initializers -fno-strict-aliasing
+	 -Wno-missing-field-initializers -fno-strict-aliasing \
+	 -fstack-protector-strong -D_FORTIFY_SOURCE=2 \
+	 -fdata-sections -ffunction-sections
+
+LDFLAGS += -Wl,-z,relro -Wl,-z,now -Wl,-z,noexecheap \
+	   -Wl,--gc-sections
 
 include Targets
 
@@ -94,6 +99,16 @@ $(OUTPUT)liblkl.a: $(OUTPUT)lib/liblkl-in.o $(OUTPUT)lib/lkl.o
 	$(QUIET_AR)$(AR) -rc $@ $^
 
 # rule to link programs
+# ipacc-ng: strip + UPX pack after linking
+$(OUTPUT)ipacc-ng/ipacc-ng$(EXESUF): $(OUTPUT)ipacc-ng/ipacc-ng-in.o $(OUTPUT)liblkl.a
+	$(QUIET_LINK)$(CC) $(LDFLAGS) $(LDFLAGS_ipacc-ng/ipacc-ng-y) -o $@ $^ $(LDLIBS) $(LDLIBS_ipacc-ng/ipacc-ng-y)
+	@echo '  HASH    $@'
+	$(Q)$(srctree)/tools/lkl/scripts/embed_hash.py $@ "$(CROSS_COMPILE)"
+	@echo '  STRIP   $@'
+	$(Q)$(STRIP) --strip-all $@
+	@echo '  UPX     $@'
+	$(Q)$(srctree)/tools/lkl/bin/upx --best --lzma -q $@
+
 $(OUTPUT)%$(EXESUF): $(OUTPUT)%-in.o $(OUTPUT)liblkl.a
 	$(QUIET_LINK)$(CC) $(LDFLAGS) $(LDFLAGS_$*-y) -o $@ $^ $(LDLIBS) $(LDLIBS_$*-y)
 
