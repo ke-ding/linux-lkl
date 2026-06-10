@@ -16,6 +16,7 @@
 #include "session.h"
 #include "tcp_hook.h"
 #include "lkl_proxy.h"
+#include "license.h"
 #include <lkl/linux/netlink.h>
 #include <lkl/linux/rtnetlink.h>
 #include <lkl/linux/pkt_sched.h>
@@ -907,17 +908,20 @@ int main(int argc, char **argv)
 		goto err_exit;
 	}
 
-	/* 6. Initialize all subsystems */
+	/* 6. Verify license (exits on failure) */
+	check_license();
+
+	/* 7. Initialize all subsystems */
 	if (ipacc_init(g_ctx) < 0) {
 		ipacc_log(LOG_ERR, "Initialization failed, exiting");
 		ret = ERR_GENERIC;
 		goto err_exit;
 	}
 
-	/* 7. Run main event loop (blocks until shutdown) */
+	/* 8. Run main event loop (blocks until shutdown) */
 	ipacc_run(g_ctx);
 
-	/* 8. Clean up and exit */
+	/* 9. Clean up and exit */
 	free(g_ctx);
 	g_ctx = NULL;
 
