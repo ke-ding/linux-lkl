@@ -340,7 +340,7 @@ static void print_usage(const char *prog)
 	       "\n"
 	       "Optional:\n"
 	       "  -c, --config <file>          Config file path"
-	       " (default: /etc/ipacc-ng.conf)\n"
+	       " (default: ./ipacc-ng.conf)\n"
 	       "  -M, --max-tcp-connections <n>  Max concurrent TCP connections"
 	       " (default: 128)\n"
 	       "  -C, --cc-algo <algo>         Congestion control algorithm"
