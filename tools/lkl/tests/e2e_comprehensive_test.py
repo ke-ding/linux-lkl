@@ -130,11 +130,13 @@ class E2ERunner:
     """Runs comprehensive e2e tests by calling perf_test infrastructure."""
 
     def __init__(self, duration: int = DEFAULT_DURATION, trials: int = DEFAULT_TRIALS,
-                 cc_algo: str = "bbr", extra_gw_args: list = None):
+                 cc_algo: str = "bbr", extra_gw_args: list = None,
+                 pacing_burst: int = None):
         self.duration = duration
         self.trials = trials
         self.cc_algo = cc_algo
         self.extra_gw_args = extra_gw_args or []
+        self.pacing_burst = pacing_burst
         self.interrupted = False
 
         # Import perf_test at init time so errors surface early
@@ -161,6 +163,17 @@ class E2ERunner:
             tmpdir = _HOME / "tmp" / f"e2e_{os.getpid()}"
             tmpdir.mkdir(parents=True, exist_ok=True)
 
+        # Determine pacing burst based on bandwidth tier.
+        # Explicit --pacing-burst overrides tier selection.
+        burst = self.pacing_burst
+        if burst is None:
+            if bw >= 155:
+                burst = 1048576   # 1 MB
+            elif bw >= 8:
+                burst = 524288    # 512 KB
+            elif bw >= 1:
+                burst = 262144    # 256 KB
+
         key = make_case_key(bw, rtt, loss)
         case_result = {
             "key": key,
@@ -169,6 +182,7 @@ class E2ERunner:
             "loss_pct": loss,
             "jitter_ms": jitter,
             "duration_s": self.duration,
+            "pacing_burst": burst if burst else 131072,
             "trials": [],
             "completed": False,
         }
@@ -185,6 +199,8 @@ class E2ERunner:
             return case_result
 
         extra_args = list(self.extra_gw_args) + ["--cc-algo", self.cc_algo]
+        if burst:
+            extra_args += ["--pacing-burst", str(burst)]
 
         for trial_idx in range(1, self.trials + 1):
             if self.interrupted:
@@ -516,6 +532,8 @@ Examples:
                         help=f"Number of trials per case (default: {DEFAULT_TRIALS})")
     parser.add_argument("--cc", type=str, default="bbr",
                         help="Congestion control algorithm (default: bbr)")
+    parser.add_argument("--pacing-burst", type=int, default=None,
+                        help="Pacing burst in bytes (default: gateway default, 128KB)")
     parser.add_argument("--resume", action="store_true",
                         help="Resume from previous interrupted run")
     parser.add_argument("--dry-run", action="store_true",
@@ -599,6 +617,7 @@ Examples:
         duration=args.duration,
         trials=args.trials,
         cc_algo=args.cc,
+        pacing_burst=args.pacing_burst,
     )
 
     try:
