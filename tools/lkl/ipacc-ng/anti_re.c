@@ -5,13 +5,16 @@
  * Implements:
  *   - SHA-256 (RFC 6234, compact implementation)
  *   - ptrace self-trace anti-debugging
- *   - /proc/self/status TracerPid check
+ *   - /proc/self/status TracerPid check (with tracer comm validation)
  *   - ARM BKPT instruction scanner
  *   - Timing-based single-step detection
  *   - .text integrity verification via embedded post-build hash
+ *   - x86: function-prologue INT3 guard (build-time prologue snapshot)
  *
- * The .text hash is embedded by tools/lkl/scripts/embed_hash.py after
- * linking.  Look for the symbol __ipacc_text_hash in .rodata.
+ * The .text hash, segment size, and bp_guard table are embedded by
+ * tools/lkl/scripts/embed_hash.py after linking.
+ * Look for symbols: __ipacc_text_hash, __ipacc_text_size, __ipacc_bp_guards
+ * in .rodata.integrity.
  */
 
 #include "anti_re.h"
@@ -188,42 +191,111 @@ static void anti_ptrace(void)
 
 /* ── anti-debug: TracerPid ──────────────────────────────────────────── */
 
+/* Known debugger / tracer command names (from /proc/<pid>/comm) */
+static const char * const known_debuggers[] = {
+	"gdb",
+	"lldb",
+	"lldb-server",
+	"strace",
+	"ltrace",
+	"rr",
+	NULL,
+};
+
 /*
  * /proc/self/status contains "TracerPid:\t<pid>".  If non-zero, a process
- * (typically a debugger) is tracing us.
+ * (typically a debugger) may be tracing us.  Cross-validate by reading
+ * /proc/<tracer_pid>/comm — only treat it as a debugger if the tracer's
+ * command name matches a known debugging tool; otherwise just warn.
  */
 static void anti_tracer_pid(void)
 {
 	FILE *fp;
 	char line[128];
+	int tracer_pid = 0;
 
 	fp = fopen("/proc/self/status", "r");
 	if (!fp)
 		return;
 
 	while (fgets(line, sizeof(line), fp)) {
-		int pid;
-
-		if (sscanf(line, "TracerPid:\t%d", &pid) == 1) {
-			if (pid != 0) {
-				fprintf(stderr,
-					"anti_re: debugger detected (TracerPid=%d)\n",
-					pid);
-				fclose(fp);
-				_exit(1);
-			}
+		if (sscanf(line, "TracerPid:\t%d", &tracer_pid) == 1)
 			break;
-		}
 	}
 	fclose(fp);
+
+	if (tracer_pid == 0)
+		return;
+
+	/* Cross-validate: check the tracer's command name */
+	{
+		char comm_path[64];
+		char comm[64];
+		FILE *cfp;
+		int i;
+
+		snprintf(comm_path, sizeof(comm_path),
+			 "/proc/%d/comm", tracer_pid);
+		cfp = fopen(comm_path, "r");
+		if (!cfp) {
+			fprintf(stderr,
+				"anti_re: TracerPid=%d but cannot read comm, "
+				"assuming debugger\n", tracer_pid);
+			_exit(1);
+		}
+
+		if (!fgets(comm, sizeof(comm), cfp)) {
+			fclose(cfp);
+			fprintf(stderr,
+				"anti_re: TracerPid=%d but empty comm, "
+				"assuming debugger\n", tracer_pid);
+			_exit(1);
+		}
+		fclose(cfp);
+
+		/* Strip trailing newline */
+		comm[strcspn(comm, "\n")] = '\0';
+
+		for (i = 0; known_debuggers[i] != NULL; i++) {
+			if (strcmp(comm, known_debuggers[i]) == 0) {
+				fprintf(stderr,
+					"anti_re: debugger detected "
+					"(TracerPid=%d, comm=%s)\n",
+					tracer_pid, comm);
+				_exit(1);
+			}
+		}
+
+		/* Not a known debugger — warn but allow */
+		fprintf(stderr,
+			"anti_re: non-debugger tracer (TracerPid=%d, "
+			"comm=%s), allowing\n", tracer_pid, comm);
+	}
 }
 
 /* ── /proc/self/maps executable region helper ───────────────────────── */
 
-static int find_exec_region(unsigned long *start, unsigned long *end)
+/*
+ * Find the executable mapping that belongs to the main binary.
+ *
+ * For UPX-compressed binaries the code lives in a /memfd:upx (deleted)
+ * anonymous mapping rather than the original file mapping (which is mapped
+ * read-only).  We must find the *correct* executable region — the one
+ * containing our actual code — not the dynamic linker, vdso, or vsyscall.
+ */
+static int find_our_exec_region(unsigned long *start, unsigned long *end)
 {
 	FILE *fp;
-	char line[256];
+	char line[512];
+	char self_exe[512];
+	ssize_t n;
+
+	/* Resolve /proc/self/exe to find our binary path */
+	n = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1);
+	if (n > 0)
+		self_exe[n] = '\0';
+	else
+		self_exe[0] = '\0';
 
 	fp = fopen("/proc/self/maps", "r");
 	if (!fp)
@@ -231,10 +303,36 @@ static int find_exec_region(unsigned long *start, unsigned long *end)
 
 	while (fgets(line, sizeof(line), fp)) {
 		unsigned long s, e;
-		char perms[5];
+		char perms[5], path[256];
+		int has_path;
 
-		if (sscanf(line, "%lx-%lx %4s", &s, &e, perms) == 3) {
-			if (perms[2] == 'x') { /* executable */
+		path[0] = '\0';
+		has_path = (sscanf(line, "%lx-%lx %4s %*x %*x:%*x %*u %255s",
+				    &s, &e, perms, path) >= 3);
+
+		if (perms[2] != 'x')
+			continue;
+
+		/* Skip kernel / non-binary mappings */
+		if (has_path) {
+			if (strcmp(path, "[vdso]") == 0 ||
+			    strcmp(path, "[vvar]") == 0 ||
+			    strcmp(path, "[vvar_vclock]") == 0 ||
+			    strcmp(path, "[vsyscall]") == 0 ||
+			    strstr(path, "/ld-linux") != NULL ||
+			    strstr(path, "/ld-musl") != NULL)
+				continue;
+
+			/* UPX: decompressed code in anonymous memfd */
+			if (strncmp(path, "/memfd:upx", 10) == 0) {
+				*start = s;
+				*end = e;
+				fclose(fp);
+				return 0;
+			}
+
+			/* Exact match against our binary */
+			if (self_exe[0] && strcmp(path, self_exe) == 0) {
 				*start = s;
 				*end = e;
 				fclose(fp);
@@ -242,22 +340,62 @@ static int find_exec_region(unsigned long *start, unsigned long *end)
 			}
 		}
 	}
+
 	fclose(fp);
 	return -1;
 }
 
 /* ── anti-debug: breakpoint scan ────────────────────────────────────── */
 
+/* bp_guard entry: embedded by embed_hash.py at build time */
+struct bp_guard {
+	uint64_t addr;        /* virtual address of function entry */
+	uint8_t  bytes[8];    /* expected first 8 bytes at that address */
+};
+
+/*
+ * Array of guarded function prologues, embedded by embed_hash.py.
+ * Terminated by an entry with addr == 0.
+ * Placed in .rodata.integrity alongside the hash symbols.
+ */
+__attribute__((section(".rodata.integrity"), aligned(32), used))
+volatile const struct bp_guard __ipacc_bp_guards[32] = {
+	{ .addr = 0 }
+};
+
 /*
  * Scans the executable mapping from /proc/self/maps for ARM BKPT
  * instructions (0xe1200070) inserted by debuggers.  Also checks for
  * the Thumb-2 BKPT encoding (0xbe??).
+ *
+ * On x86: compares the first 8 bytes of guarded functions against their
+ * build-time prologues (from __ipacc_bp_guards).  Any modification
+ * indicates a breakpoint insertion.
+ *
+ * On ARM/AArch64: scans the entire executable region for BKPT instruction
+ * encodings — the 32-bit aligned scan has near-zero false-positive rate.
  */
 void anti_bp_scan(void)
 {
+#if defined(__x86_64__) || defined(__i386__)
+	/* ── x86 / x86_64: function-prologue INT3 guard ── */
+	const struct bp_guard *g;
+
+	for (g = __ipacc_bp_guards; g->addr != 0; g++) {
+		if (memcmp((const void *)(uintptr_t)g->addr,
+			   g->bytes, 8) != 0) {
+			fprintf(stderr,
+				"anti_re: x86 prologue modified at 0x%lx "
+				"(INT3 breakpoint?)\n",
+				(unsigned long)g->addr);
+			_exit(1);
+		}
+	}
+#else
+	/* ── ARM / AArch64: BKPT instruction scan ── */
 	unsigned long start, end;
 
-	if (find_exec_region(&start, &end) != 0) {
+	if (find_our_exec_region(&start, &end) != 0) {
 		fprintf(stderr,
 			"anti_re: cannot find exec region for bp scan\n");
 		return;
@@ -305,25 +443,8 @@ void anti_bp_scan(void)
 			}
 		}
 	}
-#else
-	/*
-	 * x86 / x86_64: INT3 = 0xCC (single-byte breakpoint).
-	 * Scan byte-by-byte; a debugger overwrites the first byte of
-	 * the target instruction with 0xCC.
-	 */
-	{
-		const unsigned char *p;
-		for (p = (const unsigned char *)start;
-		     (unsigned long)p < end; p++) {
-			if (*p == 0xcc) {
-				fprintf(stderr,
-					"anti_re: x86 INT3 at %p\n",
-					(void *)p);
-				_exit(1);
-			}
-		}
-	}
 #endif
+#endif /* __x86_64__ || __i386__ */
 }
 
 /* ── anti-debug: timing check ───────────────────────────────────────── */
@@ -355,32 +476,62 @@ void anti_timing_end(unsigned int threshold_us)
 /* ── integrity check ────────────────────────────────────────────────── */
 
 /*
- * The 32-byte SHA-256 hash of the .text section, embedded by
- * tools/lkl/scripts/embed_hash.py after linking.
+ * The 32-byte SHA-256 hash of the executable PT_LOAD segment, embedded
+ * by tools/lkl/scripts/embed_hash.py after linking.
  *
  * Placed in a dedicated section so the post-build script can locate
  * and patch it deterministically.
  */
 __attribute__((section(".rodata.integrity"), aligned(32), used))
-const uint8_t __ipacc_text_hash[32] = {
+volatile const uint8_t __ipacc_text_hash[32] = {
 	[0 ... 31] = 0
 };
 
+/*
+ * The FileSiz (bytes) of the executable PT_LOAD segment — how many bytes
+ * of the executable mapping should be hashed at runtime.  Also patched
+ * by embed_hash.py.
+ */
+__attribute__((section(".rodata.integrity"), aligned(4), used))
+volatile const uint32_t __ipacc_text_size = 0;
+
+/*
+ * Verify code integrity by computing SHA-256 over the executable
+ * mapping and comparing it against the build-time hash embedded in
+ * __ipacc_text_hash.
+ *
+ * The executable mapping is located via /proc/self/maps, skipping
+ * non-binary regions (vdso, vvar, dynamic linker, etc.).  The hash
+ * covers the first __ipacc_text_size bytes of the mapping, which
+ * corresponds to the PT_LOAD executable segment's FileSiz.
+ *
+ * Returns 0 on success, -1 if the hash doesn't match or the executable
+ * region cannot be found.
+ */
 int anti_integrity_check(void)
 {
 	unsigned long start, end;
 	struct sha256_ctx ctx;
 	uint8_t computed[32];
+	unsigned int hash_len;
 	int i;
 
-	if (find_exec_region(&start, &end) != 0) {
+	if (find_our_exec_region(&start, &end) != 0) {
 		fprintf(stderr,
 			"anti_re: cannot find exec region for integrity\n");
 		return -1;
 	}
 
+	hash_len = __ipacc_text_size;
+	if (hash_len == 0 || hash_len > (unsigned int)(end - start)) {
+		/* Fallback: hash the entire mapping if size not patched */
+		hash_len = (unsigned int)(end - start);
+	}
+
+
+
 	sha256_init(&ctx);
-	sha256_update(&ctx, (const void *)start, end - start);
+	sha256_update(&ctx, (const void *)start, hash_len);
 	sha256_final(&ctx, computed);
 
 	for (i = 0; i < 32; i++) {
@@ -399,10 +550,13 @@ int anti_integrity_check(void)
 void anti_re_early_init(void)
 {
 	/*
-	 * Prevent --gc-sections from discarding __ipacc_text_hash by
-	 * emitting a reference the linker can't elide.
+	 * Prevent --gc-sections from discarding the integrity symbols
+	 * by emitting a reference the linker can't elide.
 	 */
-	__asm__ __volatile__("" : : "r"(__ipacc_text_hash));
+	__asm__ __volatile__("" : :
+			     "r"(__ipacc_text_hash),
+			     "r"(__ipacc_text_size),
+			     "r"(__ipacc_bp_guards));
 	anti_ptrace();
 	anti_tracer_pid();
 }

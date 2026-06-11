@@ -3,20 +3,29 @@
 """
 embed_hash.py — post-build .text integrity hash embedder
 
-Reads an ELF binary, computes SHA-256 of its .text section,
-and patches the hash into the __ipacc_text_hash symbol location.
+Reads an ELF binary, computes SHA-256 of the first PT_LOAD executable
+segment, and patches the hash plus segment size into the binary.
+Also extracts critical function prologue bytes for runtime INT3
+breakpoint detection on x86.
 
 Usage: embed_hash.py <binary> [toolchain_prefix]
   e.g.  embed_hash.py ipacc-ng /opt/arm32/arm-linux-gnueabihf-
 
-After patching, the runtime anti_integrity_check() in anti_re.c reads
-its own /proc/self/maps executable region, computes SHA-256, and
-compares against the embedded value.
+Embedded symbols (placed in .rodata.integrity):
+  __ipacc_text_hash[32]  — SHA-256 of the executable load segment
+  __ipacc_text_size      — uint32_t: FileSiz of the executable load segment
+  __ipacc_bp_guards[]    — array of { uint64_t addr; uint8_t bytes[8]; }
+                           for runtime INT3 breakpoint detection on x86
+
+After patching, the runtime anti_integrity_check() in anti_re.c locates
+the executable mapping in /proc/self/maps, computes SHA-256 over the
+first __ipacc_text_size bytes, and compares against __ipacc_text_hash.
 """
 
 import hashlib
 import os
 import re
+import struct
 import subprocess
 import sys
 
@@ -44,9 +53,7 @@ def find_symbol_addr(binary, sym_name):
     return None, None
 
 
-# Regex for readelf -S -W section lines:
-# [Nr] Name           Type     Addr     Off     Size   ES Flg Lk Inf Al
-# [ 7] .text          PROGBITS 000101c0 0001c0 2584a2 00  AX  0   0 64
+# Regex for readelf -S -W section lines
 SEC_RE = re.compile(
     r'^\s*\[\s*\d+\]\s+'
     r'(?P<name>\S+)\s+'
@@ -54,6 +61,20 @@ SEC_RE = re.compile(
     r'(?P<addr>[0-9a-fA-F]+)\s+'
     r'(?P<off>[0-9a-fA-F]+)\s+'
     r'(?P<size>[0-9a-fA-F]+)',
+    re.MULTILINE
+)
+
+
+# Regex for readelf -l -W program header lines
+PHDR_RE = re.compile(
+    r'^\s*LOAD\s+'
+    r'(?P<offset>0x[0-9a-fA-F]+)\s+'
+    r'(?P<vaddr>0x[0-9a-fA-F]+)\s+'
+    r'(?P<paddr>0x[0-9a-fA-F]+)\s+'
+    r'(?P<filesz>0x[0-9a-fA-F]+)\s+'
+    r'(?P<memsz>0x[0-9a-fA-F]+)\s+'
+    r'(?P<flags>[RWE][ RWE][ RWE])\s+'
+    r'(?P<align>0x[0-9a-fA-F]+)',
     re.MULTILINE
 )
 
@@ -81,6 +102,19 @@ def find_section_for_addr(binary, sym_addr):
     return None
 
 
+def find_text_segment(binary):
+    """Find the first PT_LOAD executable segment.
+       Returns (p_offset, p_filesz, p_vaddr) or (None, None, None)."""
+    txt = run_readelf(binary, "-l", "-W")
+    for m in PHDR_RE.finditer(txt):
+        flags = m.group("flags")
+        if 'E' in flags:  # executable
+            return (int(m.group("offset"), 16),
+                    int(m.group("filesz"), 16),
+                    int(m.group("vaddr"), 16))
+    return None, None, None
+
+
 def hash_file_range(binary, offset, size):
     """Read a byte range from a file and compute SHA-256."""
     with open(binary, "rb") as f:
@@ -89,11 +123,86 @@ def hash_file_range(binary, offset, size):
     return hashlib.sha256(data).digest()
 
 
+def read_file_bytes(binary, offset, size):
+    """Read raw bytes at a file offset."""
+    with open(binary, "rb") as f:
+        f.seek(offset)
+        return f.read(size)
+
+
 def patch_binary(binary, file_offset, data):
     """Write data at a specific byte offset in the file."""
     with open(binary, "r+b") as f:
         f.seek(file_offset)
         f.write(data)
+
+
+# Key functions whose prologues we guard against INT3 breakpoints.
+GUARDED_FUNCTIONS = [
+    "anti_re_early_init",
+    "anti_bp_scan",
+    "anti_integrity_check",
+    "check_license",
+    "main",
+]
+
+GUARD_PROLOGUE_LEN = 8   # bytes per function prologue
+GUARD_ENTRY_SIZE = 16    # uint64_t addr (8) + uint8_t bytes[8]
+
+
+def build_bp_guards(binary):
+    """Extract virtual addresses and first N bytes of guarded functions.
+       Returns bytes ready to patch into __ipacc_bp_guards."""
+    entries = []
+
+    for sym_name in GUARDED_FUNCTIONS:
+        sym_addr, sym_size = find_symbol_addr(binary, sym_name)
+        if sym_addr is None:
+            print(f"  WARNING: symbol '{sym_name}' not found, skipping",
+                  file=sys.stderr)
+            continue
+        if sym_size < GUARD_PROLOGUE_LEN:
+            print(f"  WARNING: '{sym_name}' too small ({sym_size} bytes), "
+                  f"skipping", file=sys.stderr)
+            continue
+
+        sym_sec = find_section_for_addr(binary, sym_addr)
+        if sym_sec is None:
+            print(f"  WARNING: cannot find section for {sym_name} "
+                  f"at 0x{sym_addr:x}", file=sys.stderr)
+            continue
+
+        sec_addr, sec_offs, _ = find_section(binary, sym_sec)
+        file_offset = sec_offs + (sym_addr - sec_addr)
+        prologue = read_file_bytes(binary, file_offset, GUARD_PROLOGUE_LEN)
+
+        if len(prologue) < GUARD_PROLOGUE_LEN:
+            print(f"  WARNING: short read for '{sym_name}'", file=sys.stderr)
+            continue
+
+        entries.append((sym_addr, prologue))
+        print(f"  Guard  {sym_name}: VA=0x{sym_addr:x} "
+              f"prologue={prologue.hex()}")
+
+    # Serialize: each entry is uint64_t addr (LE) + 8 raw bytes
+    buf = b""
+    for addr, prologue in entries:
+        buf += struct.pack("<Q", addr)
+        buf += prologue
+
+    return buf, len(entries)
+
+
+def va_to_file_offset(binary, vaddr):
+    """Convert a virtual address to a file offset by matching sections."""
+    txt = run_readelf(binary, "-S", "-W")
+    for m in SEC_RE.finditer(txt):
+        sec_addr = int(m.group("addr"), 16)
+        sec_size = int(m.group("size"), 16)
+        sec_offs = int(m.group("off"), 16)
+        if sec_addr <= vaddr < sec_addr + sec_size:
+            return sec_offs + (vaddr - sec_addr)
+    return None
 
 
 def main():
@@ -107,53 +216,97 @@ def main():
         print(f"ERROR: {binary} not found", file=sys.stderr)
         sys.exit(1)
 
-    # If toolchain prefix given, use its readelf
     if len(sys.argv) >= 3 and sys.argv[2]:
         global READELF
         READELF = sys.argv[2] + "readelf"
 
-    # Locate the hash placeholder symbol
-    sym_addr, sym_size = find_symbol_addr(binary, "__ipacc_text_hash")
-    if sym_addr is None:
-        print(f"ERROR: __ipacc_text_hash symbol not found in {binary}",
+    # ── 1. Locate __ipacc_text_hash ──
+    hash_addr, hash_size = find_symbol_addr(binary, "__ipacc_text_hash")
+    if hash_addr is None:
+        print("ERROR: __ipacc_text_hash symbol not found", file=sys.stderr)
+        sys.exit(1)
+    if hash_size != 32:
+        print(f"ERROR: __ipacc_text_hash has size {hash_size}, expected 32",
               file=sys.stderr)
         sys.exit(1)
-    if sym_size != 32:
-        print(f"ERROR: __ipacc_text_hash has size {sym_size}, expected 32",
-              file=sys.stderr)
+
+    hash_sec = find_section_for_addr(binary, hash_addr)
+    hash_sec_addr, hash_sec_offs, _ = find_section(binary, hash_sec)
+    hash_patch_offs = hash_sec_offs + (hash_addr - hash_sec_addr)
+    print(f"  Symbol  __ipacc_text_hash at 0x{hash_addr:x} "
+          f"in section {hash_sec}")
+    print(f"  Section {hash_sec}: vaddr=0x{hash_sec_addr:x} "
+          f"file_off=0x{hash_sec_offs:x}  patch_at=0x{hash_patch_offs:x}")
+
+    # ── 2. Locate __ipacc_text_size ──
+    size_addr, size_sym_size = find_symbol_addr(binary, "__ipacc_text_size")
+    if size_addr is None:
+        print("ERROR: __ipacc_text_size symbol not found", file=sys.stderr)
+        sys.exit(1)
+    if size_sym_size != 4:
+        print(f"ERROR: __ipacc_text_size has size {size_sym_size}, "
+              f"expected 4", file=sys.stderr)
         sys.exit(1)
 
-    # Find which section the symbol lives in
-    sym_sec = find_section_for_addr(binary, sym_addr)
-    if sym_sec is None:
-        print(f"ERROR: cannot find section for __ipacc_text_hash "
-              f"at 0x{sym_addr:x}", file=sys.stderr)
+    size_file_offs = va_to_file_offset(binary, size_addr)
+    if size_file_offs is None:
+        print(f"ERROR: cannot convert __ipacc_text_size VA 0x{size_addr:x} "
+              f"to file offset", file=sys.stderr)
         sys.exit(1)
-    print(f"  Symbol  __ipacc_text_hash at 0x{sym_addr:x} "
-          f"in section {sym_sec}")
+    print(f"  Symbol  __ipacc_text_size at VA=0x{size_addr:x} "
+          f"file_off=0x{size_file_offs:x}")
 
-    # Convert virtual address to file offset
-    sec_addr, sec_offs, _ = find_section(binary, sym_sec)
-    if sec_addr is None:
-        print(f"ERROR: cannot find section {sym_sec}", file=sys.stderr)
+    # ── 3. Locate __ipacc_bp_guards ──
+    guard_addr, guard_sym_size = find_symbol_addr(binary, "__ipacc_bp_guards")
+    if guard_addr is None:
+        print("ERROR: __ipacc_bp_guards symbol not found", file=sys.stderr)
         sys.exit(1)
-    file_patch_offs = sec_offs + (sym_addr - sec_addr)
-    print(f"  Section {sym_sec}: vaddr=0x{sec_addr:x} "
-          f"file_off=0x{sec_offs:x}  patch_at=0x{file_patch_offs:x}")
 
-    # Find .text section and compute its hash
-    txt_addr, txt_offs, txt_size = find_section(binary, ".text")
-    if txt_addr is None:
-        print("ERROR: .text section not found", file=sys.stderr)
+    guard_file_offs = va_to_file_offset(binary, guard_addr)
+    if guard_file_offs is None:
+        print(f"ERROR: cannot convert __ipacc_bp_guards VA 0x{guard_addr:x} "
+              f"to file offset", file=sys.stderr)
         sys.exit(1)
-    print(f"  .text:   off=0x{txt_offs:x} size={txt_size}")
+    print(f"  Symbol  __ipacc_bp_guards at VA=0x{guard_addr:x} "
+          f"size={guard_sym_size} file_off=0x{guard_file_offs:x}")
 
-    txt_hash = hash_file_range(binary, txt_offs, txt_size)
+    # ── 4. Find PT_LOAD executable segment and compute hash ──
+    txt_offs, txt_filesz, txt_vaddr = find_text_segment(binary)
+    if txt_offs is None:
+        print("ERROR: no executable PT_LOAD segment found", file=sys.stderr)
+        sys.exit(1)
+    print(f"  PT_LOAD EXEC: file_off=0x{txt_offs:x} "
+          f"filesz={txt_filesz} (0x{txt_filesz:x}) vaddr=0x{txt_vaddr:x}")
+
+    txt_hash = hash_file_range(binary, txt_offs, txt_filesz)
     print(f"  SHA-256: {txt_hash.hex()}")
 
-    # Patch the hash into the binary
-    patch_binary(binary, file_patch_offs, txt_hash)
-    print(f"  SUCCESS: patched 32 bytes at 0x{file_patch_offs:x}")
+    # ── 5. Build bp_guard entries ──
+    guard_data, num_guards = build_bp_guards(binary)
+    if len(guard_data) > guard_sym_size:
+        print(f"  WARNING: bp_guard data ({len(guard_data)} bytes) exceeds "
+              f"symbol size ({guard_sym_size}), truncating", file=sys.stderr)
+        guard_data = guard_data[:guard_sym_size]
+
+    # Pad remaining space with zeros
+    if len(guard_data) < guard_sym_size:
+        guard_data += b"\x00" * (guard_sym_size - len(guard_data))
+
+    print(f"  Guards: {num_guards} functions, "
+          f"{num_guards * GUARD_ENTRY_SIZE} bytes data")
+
+    # ── 6. Patch everything ──
+    patch_binary(binary, hash_patch_offs, txt_hash)
+    print(f"  PATCH  hash: 32 bytes at 0x{hash_patch_offs:x}")
+
+    size_bytes = struct.pack("<I", txt_filesz)
+    patch_binary(binary, size_file_offs, size_bytes)
+    print(f"  PATCH  text_size: {txt_filesz} (0x{txt_filesz:x}) "
+          f"at 0x{size_file_offs:x}")
+
+    patch_binary(binary, guard_file_offs, guard_data)
+    print(f"  PATCH  bp_guards: {len(guard_data)} bytes "
+          f"at 0x{guard_file_offs:x}")
 
 
 if __name__ == "__main__":
