@@ -14,10 +14,14 @@
   1. `make ARCH=lkl defconfig`
   2. `rm -f tools/lkl/lib/lkl.o tools/lkl/Makefile.conf`
   3. `make ARCH=lkl -C tools/lkl`, 并且应该加上参数-jN，N为自动检测cpu核心数量
-- 增量交叉编译流程
+- arm32增量交叉编译流程
   1. `make ARCH=lkl arm32_defconfig`
   2. `rm -f tools/lkl/lib/lkl.o tools/lkl/Makefile.conf`
   3. `make ARCH=lkl CROSS_COMPILE=/opt/arm32/arm-linux-gnueabihf- KCONFIG=arm32_defconfig -C tools/lkl`, 并且应该加上参数-jN，N为自动检测cpu核心数量
+- arm64增量交叉编译流程
+  1. `make ARCH=lkl arm64_defconfig`
+  2. `rm -f tools/lkl/lib/lkl.o tools/lkl/Makefile.conf`
+  3. `make ARCH=lkl CROSS_COMPILE=/opt/arm64/aarch64-linux-gnu- KCONFIG=arm64_defconfig -C tools/lkl`, 并且应该加上参数-jN，N为自动检测cpu核心数量
 # 默认情况下，主程序是从主机的两块物理网卡通过netmap方式读写数据再和lkl环境交互，但如果主机不具备netmap的运行环境的情况下，可通过开关参数（如通过配置lkl的CONFIG_USE_RAWSOCK）将主机收发分组的方式回退到raw的方式。但不管采用哪种方式，从主机拿到数据后与lkl的交互方式保持一致。
 # 在wan出口之前实现一个发送速控制的模块，核心功能是保证发送速率不超过设定的wan口速率，速率超过限定速率时通过RED方式进行分组丢弃。
 # 使用git提交时，不要加CoAuthor，但请加入提交概要，概要应逐条用英语说明主要改动
