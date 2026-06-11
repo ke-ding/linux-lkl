@@ -256,7 +256,6 @@ static int find_exec_region(unsigned long *start, unsigned long *end)
 void anti_bp_scan(void)
 {
 	unsigned long start, end;
-	const uint32_t *p;
 
 	if (find_exec_region(&start, &end) != 0) {
 		fprintf(stderr,
@@ -264,39 +263,67 @@ void anti_bp_scan(void)
 		return;
 	}
 
-	for (p = (const uint32_t *)start;
-	     (unsigned long)(p + 1) <= end; p++) {
-		uint32_t w = *p;
-
 #if defined(__aarch64__)
-		/*
-		 * ARM64 BKPT #imm16
-		 * Encoding: 1101.0100.001x.xxxx.xxxx.xxxx.xxx0.0000
-		 * Mask 0xffe0001f isolates opcode bits; any immediate matches.
-		 */
-		if ((w & 0xffe0001f) == 0xd4200000) {
-			fprintf(stderr,
-				"anti_re: AArch64 BKPT at %p (0x%08x)\n",
-				(void *)p, w);
-			_exit(1);
+	{
+		const uint32_t *p;
+		for (p = (const uint32_t *)start;
+		     (unsigned long)(p + 1) <= end; p++) {
+			uint32_t w = *p;
+
+			/*
+			 * ARM64 BKPT #imm16
+			 * Encoding: 1101.0100.001x.xxxx.xxxx.xxxx.xxx0.0000
+			 */
+			if ((w & 0xffe0001f) == 0xd4200000) {
+				fprintf(stderr,
+					"anti_re: AArch64 BKPT at %p (0x%08x)\n",
+					(void *)p, w);
+				_exit(1);
+			}
 		}
-#elif defined(__arm__)
-		/* ARM BKPT: 0xe1200070 (ARM mode) variants */
-		if ((w & 0xfff000f0) == 0xe1200070) {
-			fprintf(stderr,
-				"anti_re: ARM BKPT at %p (0x%08x)\n",
-				(void *)p, w);
-			_exit(1);
-		}
-		/* Thumb BKPT: 0xbe?? in the lower half-word */
-		if ((w & 0x0000ff00) == 0x0000be00) {
-			fprintf(stderr,
-				"anti_re: Thumb BKPT at %p (0x%08x)\n",
-				(void *)p, w);
-			_exit(1);
-		}
-#endif
 	}
+#elif defined(__arm__)
+	{
+		const uint32_t *p;
+		for (p = (const uint32_t *)start;
+		     (unsigned long)(p + 1) <= end; p++) {
+			uint32_t w = *p;
+
+			/* ARM BKPT: 0xe1200070 (ARM mode) variants */
+			if ((w & 0xfff000f0) == 0xe1200070) {
+				fprintf(stderr,
+					"anti_re: ARM BKPT at %p (0x%08x)\n",
+					(void *)p, w);
+				_exit(1);
+			}
+			/* Thumb BKPT: 0xbe?? in the lower half-word */
+			if ((w & 0x0000ff00) == 0x0000be00) {
+				fprintf(stderr,
+					"anti_re: Thumb BKPT at %p (0x%08x)\n",
+					(void *)p, w);
+				_exit(1);
+			}
+		}
+	}
+#else
+	/*
+	 * x86 / x86_64: INT3 = 0xCC (single-byte breakpoint).
+	 * Scan byte-by-byte; a debugger overwrites the first byte of
+	 * the target instruction with 0xCC.
+	 */
+	{
+		const unsigned char *p;
+		for (p = (const unsigned char *)start;
+		     (unsigned long)p < end; p++) {
+			if (*p == 0xcc) {
+				fprintf(stderr,
+					"anti_re: x86 INT3 at %p\n",
+					(void *)p);
+				_exit(1);
+			}
+		}
+	}
+#endif
 }
 
 /* ── anti-debug: timing check ───────────────────────────────────────── */
