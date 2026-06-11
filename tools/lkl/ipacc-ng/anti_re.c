@@ -6,10 +6,12 @@
  *   - SHA-256 (RFC 6234, compact implementation)
  *   - ptrace self-trace anti-debugging
  *   - /proc/self/status TracerPid check (with tracer comm validation)
- *   - ARM BKPT instruction scanner
+ *   - Function-prologue guard (all arches): verifies first 8 bytes of
+ *     critical functions against build-time snapshots
+ *   - ARM32: BKPT + Thumb BKPT full exec-region scan
+ *   - ARM64: BRK + HLT full exec-region scan + hardware breakpoint detection
  *   - Timing-based single-step detection
  *   - .text integrity verification via embedded post-build hash
- *   - x86: function-prologue INT3 guard (build-time prologue snapshot)
  *
  * The .text hash, segment size, and bp_guard table are embedded by
  * tools/lkl/scripts/embed_hash.py after linking.
@@ -26,6 +28,7 @@
 #include <unistd.h>
 #include <time.h>
 #include <sys/ptrace.h>
+#include <sys/uio.h>       /* struct iovec — for PTRACE_GETREGSET */
 
 /* ── SHA-256 (compact, public-domain derivation) ─────────────────────── */
 
@@ -364,87 +367,105 @@ volatile const struct bp_guard __ipacc_bp_guards[32] = {
 };
 
 /*
- * Scans the executable mapping from /proc/self/maps for ARM BKPT
- * instructions (0xe1200070) inserted by debuggers.  Also checks for
- * the Thumb-2 BKPT encoding (0xbe??).
+ * Breakpoint scan — two-layer defense:
  *
- * On x86: compares the first 8 bytes of guarded functions against their
- * build-time prologues (from __ipacc_bp_guards).  Any modification
- * indicates a breakpoint insertion.
+ * Layer 1 (all architectures): function-prologue guard — compares the
+ * first 8 bytes of guarded critical functions against build-time
+ * snapshots embedded in __ipacc_bp_guards.  Catches INT3 / BKPT / HLT
+ * insertions at function entries as well as inline hook trampolines.
  *
- * On ARM/AArch64: scans the entire executable region for BKPT instruction
- * encodings — the 32-bit aligned scan has near-zero false-positive rate.
+ * Layer 2 (ARM / AArch64 only): full executable-region BKPT scan.
+ * ARM/AArch64 fixed-width instructions make a 32-bit-aligned scan
+ * reliable with near-zero false-positive rate.
+ *
+ * On AArch64 the scan also checks for HLT #imm16, which some debuggers
+ * may use as an alternative trapping instruction to BRK #imm16.
  */
 void anti_bp_scan(void)
 {
-#if defined(__x86_64__) || defined(__i386__)
-	/* ── x86 / x86_64: function-prologue INT3 guard ── */
-	const struct bp_guard *g;
+	/* ── Layer 1 (all arches): function-prologue guard ──────── */
+	{
+		const volatile struct bp_guard *g;
 
-	for (g = __ipacc_bp_guards; g->addr != 0; g++) {
-		if (memcmp((const void *)(uintptr_t)g->addr,
-			   g->bytes, 8) != 0) {
-			fprintf(stderr,
-				"anti_re: x86 prologue modified at 0x%lx "
-				"(INT3 breakpoint?)\n",
-				(unsigned long)g->addr);
-			_exit(1);
+		for (g = __ipacc_bp_guards; g->addr != 0; g++) {
+			if (memcmp((const void *)(uintptr_t)g->addr,
+				   (const void *)g->bytes, 8) != 0) {
+				fprintf(stderr,
+					"anti_re: prologue modified at 0x%lx "
+					"(breakpoint/hook?)\n",
+					(unsigned long)g->addr);
+				_exit(1);
+			}
 		}
 	}
-#else
-	/* ── ARM / AArch64: BKPT instruction scan ── */
-	unsigned long start, end;
 
-	if (find_our_exec_region(&start, &end) != 0) {
-		fprintf(stderr,
-			"anti_re: cannot find exec region for bp scan\n");
-		return;
-	}
+	/* ── Layer 2 (ARM / AArch64): full exec-region BKPT scan ─ */
+#if defined(__arm__) || defined(__aarch64__)
+	{
+		unsigned long start, end;
+
+		if (find_our_exec_region(&start, &end) != 0) {
+			fprintf(stderr,
+				"anti_re: cannot find exec region for bp scan\n");
+			return;
+		}
 
 #if defined(__aarch64__)
-	{
-		const uint32_t *p;
-		for (p = (const uint32_t *)start;
-		     (unsigned long)(p + 1) <= end; p++) {
-			uint32_t w = *p;
+		{
+			const uint32_t *p;
+			for (p = (const uint32_t *)start;
+			     (unsigned long)(p + 1) <= end; p++) {
+				uint32_t w = *p;
 
-			/*
-			 * ARM64 BKPT #imm16
-			 * Encoding: 1101.0100.001x.xxxx.xxxx.xxxx.xxx0.0000
-			 */
-			if ((w & 0xffe0001f) == 0xd4200000) {
-				fprintf(stderr,
-					"anti_re: AArch64 BKPT at %p (0x%08x)\n",
-					(void *)p, w);
-				_exit(1);
+				/*
+				 * AArch64 BRK #imm16
+				 * Encoding: 1101.0100.001x.xxxx.xxxx.xxxx.xxx0.0000
+				 */
+				if ((w & 0xffe0001f) == 0xd4200000) {
+					fprintf(stderr,
+						"anti_re: AArch64 BRK at %p (0x%08x)\n",
+						(void *)p, w);
+					_exit(1);
+				}
+
+				/*
+				 * AArch64 HLT #imm16
+				 * Encoding: 1101.0100.010x.xxxx.xxxx.xxxx.xxx0.0000
+				 */
+				if ((w & 0xffe0001f) == 0xd4400000) {
+					fprintf(stderr,
+						"anti_re: AArch64 HLT at %p (0x%08x)\n",
+						(void *)p, w);
+					_exit(1);
+				}
 			}
 		}
-	}
 #elif defined(__arm__)
-	{
-		const uint32_t *p;
-		for (p = (const uint32_t *)start;
-		     (unsigned long)(p + 1) <= end; p++) {
-			uint32_t w = *p;
+		{
+			const uint32_t *p;
+			for (p = (const uint32_t *)start;
+			     (unsigned long)(p + 1) <= end; p++) {
+				uint32_t w = *p;
 
-			/* ARM BKPT: 0xe1200070 (ARM mode) variants */
-			if ((w & 0xfff000f0) == 0xe1200070) {
-				fprintf(stderr,
-					"anti_re: ARM BKPT at %p (0x%08x)\n",
-					(void *)p, w);
-				_exit(1);
-			}
-			/* Thumb BKPT: 0xbe?? in the lower half-word */
-			if ((w & 0x0000ff00) == 0x0000be00) {
-				fprintf(stderr,
-					"anti_re: Thumb BKPT at %p (0x%08x)\n",
-					(void *)p, w);
-				_exit(1);
+				/* ARM BKPT: 0xe1200070 (ARM mode) variants */
+				if ((w & 0xfff000f0) == 0xe1200070) {
+					fprintf(stderr,
+						"anti_re: ARM BKPT at %p (0x%08x)\n",
+						(void *)p, w);
+					_exit(1);
+				}
+				/* Thumb BKPT: 0xbe?? in the lower half-word */
+				if ((w & 0x0000ff00) == 0x0000be00) {
+					fprintf(stderr,
+						"anti_re: Thumb BKPT at %p (0x%08x)\n",
+						(void *)p, w);
+					_exit(1);
+				}
 			}
 		}
-	}
 #endif
-#endif /* __x86_64__ || __i386__ */
+	}
+#endif /* __arm__ || __aarch64__ */
 }
 
 /* ── anti-debug: timing check ───────────────────────────────────────── */
@@ -545,6 +566,96 @@ int anti_integrity_check(void)
 	return 0;
 }
 
+/* ── anti-debug: hardware breakpoint detection (ARM64) ──────────────── */
+
+#if defined(__aarch64__)
+
+/*
+ * NT_ARM_HW_BREAK / NT_ARM_HW_WATCH are defined in <linux/elf.h>.
+ * Define them here to avoid a hard dependency on kernel headers when
+ * cross-compiling from a non-ARM64 host.
+ */
+#ifndef NT_ARM_HW_BREAK
+#define NT_ARM_HW_BREAK  0x402
+#endif
+#ifndef NT_ARM_HW_WATCH
+#define NT_ARM_HW_WATCH  0x403
+#endif
+
+/*
+ * struct user_hwdebug_state from arch/arm64/include/uapi/asm/ptrace.h.
+ * This is an ABI-stable UAPI type.  Re-declared here so we can build
+ * without the ARM64 kernel headers installed on the host.
+ */
+struct anti_hwdebug_state {
+	uint32_t dbg_info;
+	uint32_t pad;
+	struct {
+		uint64_t addr;
+		uint32_t ctrl;
+		uint32_t pad;
+	} dbg_regs[16];
+};
+
+/*
+ * Detect hardware breakpoints and watchpoints set by a debugger on
+ * this process.  Reads the debug register file via ptrace(PTRACE_GETREGSET).
+ *
+ * This MUST be called before PTRACE_TRACEME — after a successful
+ * PTRACE_TRACEME the kernel blocks further self-ptrace operations
+ * until a tracer attaches.
+ */
+static void anti_hwbp_check(void)
+{
+	struct iovec iov;
+	struct anti_hwdebug_state hw;
+	int i, n;
+
+	/* ── Hardware breakpoints (NT_ARM_HW_BREAK) ── */
+	iov.iov_base = &hw;
+	iov.iov_len = sizeof(hw);
+	if (ptrace(PTRACE_GETREGSET, getpid(),
+		   NT_ARM_HW_BREAK, &iov) == 0) {
+		n = hw.dbg_info & 0xff;
+		for (i = 0; i < n && i < 16; i++) {
+			if (hw.dbg_regs[i].ctrl & 0x1) {
+				fprintf(stderr,
+					"anti_re: AArch64 hw breakpoint %d "
+					"active (addr=0x%lx, ctrl=0x%x)\n",
+					i,
+					(unsigned long)hw.dbg_regs[i].addr,
+					hw.dbg_regs[i].ctrl);
+				_exit(1);
+			}
+		}
+	}
+
+	/* ── Hardware watchpoints (NT_ARM_HW_WATCH) ── */
+	iov.iov_base = &hw;
+	iov.iov_len = sizeof(hw);
+	if (ptrace(PTRACE_GETREGSET, getpid(),
+		   NT_ARM_HW_WATCH, &iov) == 0) {
+		n = (hw.dbg_info >> 8) & 0xff;
+		for (i = 0; i < n && i < 16; i++) {
+			if (hw.dbg_regs[i].ctrl & 0x1) {
+				fprintf(stderr,
+					"anti_re: AArch64 hw watchpoint %d "
+					"active (addr=0x%lx, ctrl=0x%x)\n",
+					i,
+					(unsigned long)hw.dbg_regs[i].addr,
+					hw.dbg_regs[i].ctrl);
+				_exit(1);
+			}
+		}
+	}
+}
+
+#else /* !__aarch64__ */
+
+static void anti_hwbp_check(void) { /* no-op */ }
+
+#endif /* __aarch64__ */
+
 /* ── entry point ────────────────────────────────────────────────────── */
 
 void anti_re_early_init(void)
@@ -557,6 +668,12 @@ void anti_re_early_init(void)
 			     "r"(__ipacc_text_hash),
 			     "r"(__ipacc_text_size),
 			     "r"(__ipacc_bp_guards));
+
+	/*
+	 * Hardware breakpoint/watchpoint check must come BEFORE
+	 * anti_ptrace() — PTRACE_TRACEME blocks further self-ptrace.
+	 */
+	anti_hwbp_check();
 	anti_ptrace();
 	anti_tracer_pid();
 }

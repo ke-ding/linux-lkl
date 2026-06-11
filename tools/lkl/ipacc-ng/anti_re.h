@@ -7,8 +7,11 @@
  *
  * Layers:
  *   - ptrace self-attach to detect debuggers (gdb, strace, ltrace)
- *   - /proc/self/status TracerPid check
- *   - Software breakpoint (BKPT) scan in own .text segment
+ *   - /proc/self/status TracerPid check with tracer comm cross-validation
+ *   - Function-prologue guard (all arches): verifies first 8 bytes of
+ *     critical functions against build-time snapshots
+ *   - Full exec-region BKPT scan (ARM32: ARM + Thumb; ARM64: BRK + HLT)
+ *   - AArch64 hardware breakpoint/watchpoint detection
  *   - Timing check to detect single-step debugging
  *   - SHA-256 integrity verification of .text section
  *
