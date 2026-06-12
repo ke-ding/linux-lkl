@@ -115,6 +115,24 @@ def find_text_segment(binary):
     return None, None, None
 
 
+def find_section_vaddr(binary, sec_name):
+    """Return the virtual address of a section, or None."""
+    txt = run_readelf(binary, "-S", "-W")
+    for m in SEC_RE.finditer(txt):
+        if m.group("name") == sec_name:
+            return int(m.group("addr"), 16)
+    return None
+
+
+def find_section_size(binary, sec_name):
+    """Return the size of a section, or None."""
+    txt = run_readelf(binary, "-S", "-W")
+    for m in SEC_RE.finditer(txt):
+        if m.group("name") == sec_name:
+            return int(m.group("size"), 16)
+    return None
+
+
 def hash_file_range(binary, offset, size):
     """Read a byte range from a file and compute SHA-256."""
     with open(binary, "rb") as f:
@@ -278,8 +296,42 @@ def main():
     print(f"  PT_LOAD EXEC: file_off=0x{txt_offs:x} "
           f"filesz={txt_filesz} (0x{txt_filesz:x}) vaddr=0x{txt_vaddr:x}")
 
-    txt_hash = hash_file_range(binary, txt_offs, txt_filesz)
+    # On ARM32 the single RWE LOAD covers from file offset 0 (p_offset=0),
+    # which includes the ELF header and program headers.  strip (which
+    # runs after us) modifies ELF header fields like e_shnum, so if we
+    # hash those bytes the runtime check will never match the post-strip
+    # decompressed data.  Skip the ELF + program header region entirely.
+    #
+    # Hash range: [p_offset + hdr_end, p_offset + rodata_end) in file,
+    # which maps to [p_vaddr + hdr_end, p_vaddr + rodata_end) in memory.
+    with open(binary, "rb") as f:
+        elf_hdr = f.read(52)
+        e_phoff = struct.unpack_from("<I", elf_hdr, 28)[0]
+        e_phentsize = struct.unpack_from("<H", elf_hdr, 42)[0]
+        e_phnum = struct.unpack_from("<H", elf_hdr, 44)[0]
+        hdr_end = e_phoff + e_phnum * e_phentsize
+    print(f"  ELF hdr end: e_phoff=0x{e_phoff:x}"
+          f" phentsize=0x{e_phentsize:x} phnum={e_phnum}"
+          f" hdr_end=0x{hdr_end:x}")
+
+    rodata_vaddr = find_section_vaddr(binary, ".rodata")
+    rodata_size  = find_section_size(binary, ".rodata")
+    if rodata_vaddr is not None and rodata_size is not None:
+        rodata_end = rodata_vaddr + rodata_size
+        hash_len = rodata_end - txt_vaddr - hdr_end
+        print(f"  .rodata: vaddr=0x{rodata_vaddr:x} size=0x{rodata_size:x}"
+              f"  .rodata_end=0x{rodata_end:x}"
+              f"  hash_len(excl-hdr)={hash_len} (0x{hash_len:x})")
+    else:
+        hash_len = txt_filesz - hdr_end  # fallback
+        print(f"  .rodata not found, using (filesz-hdr)={hash_len}")
+
+    start_offs = txt_offs + hdr_end
+    txt_hash = hash_file_range(binary, start_offs, hash_len)
     print(f"  SHA-256: {txt_hash.hex()}")
+
+    # Patch __ipacc_text_size with payload size (excluding headers)
+    txt_filesz = hash_len
 
     # ── 5. Build bp_guard entries ──
     guard_data, num_guards = build_bp_guards(binary)

@@ -268,37 +268,24 @@ static void anti_tracer_pid(void)
 				_exit(1);
 			}
 		}
-
-		/* Not a known debugger — warn but allow */
-		fprintf(stderr,
-			"anti_re: non-debugger tracer (TracerPid=%d, "
-			"comm=%s), allowing\n", tracer_pid, comm);
 	}
 }
 
 /* ── /proc/self/maps executable region helper ───────────────────────── */
 
+/* Forward declaration — defined later in .rodata.integrity */
+extern volatile const uint8_t __ipacc_text_hash[32];
+
 /*
- * Find the executable mapping that belongs to the main binary.
- *
- * For UPX-compressed binaries the code lives in a /memfd:upx (deleted)
- * anonymous mapping rather than the original file mapping (which is mapped
- * read-only).  We must find the *correct* executable region — the one
- * containing our actual code — not the dynamic linker, vdso, or vsyscall.
+ * Find the executable mapping that contains our code, identified by
+ * the presence of __ipacc_text_hash within it.  This works regardless
+ * of whether UPX uses memfd, anonymous mmap, or in-place decompression.
  */
 static int find_our_exec_region(unsigned long *start, unsigned long *end)
 {
 	FILE *fp;
 	char line[512];
-	char self_exe[512];
-	ssize_t n;
-
-	/* Resolve /proc/self/exe to find our binary path */
-	n = readlink("/proc/self/exe", self_exe, sizeof(self_exe) - 1);
-	if (n > 0)
-		self_exe[n] = '\0';
-	else
-		self_exe[0] = '\0';
+	unsigned long our_addr = (unsigned long)__ipacc_text_hash;
 
 	fp = fopen("/proc/self/maps", "r");
 	if (!fp)
@@ -306,41 +293,19 @@ static int find_our_exec_region(unsigned long *start, unsigned long *end)
 
 	while (fgets(line, sizeof(line), fp)) {
 		unsigned long s, e;
-		char perms[5], path[256];
-		int has_path;
+		char perms[5];
 
-		path[0] = '\0';
-		has_path = (sscanf(line, "%lx-%lx %4s %*x %*x:%*x %*u %255s",
-				    &s, &e, perms, path) >= 3);
+		if (sscanf(line, "%lx-%lx %4s", &s, &e, perms) != 3)
+			continue;
 
 		if (perms[2] != 'x')
 			continue;
 
-		/* Skip kernel / non-binary mappings */
-		if (has_path) {
-			if (strcmp(path, "[vdso]") == 0 ||
-			    strcmp(path, "[vvar]") == 0 ||
-			    strcmp(path, "[vvar_vclock]") == 0 ||
-			    strcmp(path, "[vsyscall]") == 0 ||
-			    strstr(path, "/ld-linux") != NULL ||
-			    strstr(path, "/ld-musl") != NULL)
-				continue;
-
-			/* UPX: decompressed code in anonymous memfd */
-			if (strncmp(path, "/memfd:upx", 10) == 0) {
-				*start = s;
-				*end = e;
-				fclose(fp);
-				return 0;
-			}
-
-			/* Exact match against our binary */
-			if (self_exe[0] && strcmp(path, self_exe) == 0) {
-				*start = s;
-				*end = e;
-				fclose(fp);
-				return 0;
-			}
+		if (s <= our_addr && our_addr < e) {
+			*start = s;
+			*end = e;
+			fclose(fp);
+			return 0;
 		}
 	}
 
@@ -454,13 +419,6 @@ void anti_bp_scan(void)
 						(void *)p, w);
 					_exit(1);
 				}
-				/* Thumb BKPT: 0xbe?? in the lower half-word */
-				if ((w & 0x0000ff00) == 0x0000be00) {
-					fprintf(stderr,
-						"anti_re: Thumb BKPT at %p (0x%08x)\n",
-						(void *)p, w);
-					_exit(1);
-				}
 			}
 		}
 #endif
@@ -497,7 +455,7 @@ void anti_timing_end(unsigned int threshold_us)
 /* ── integrity check ────────────────────────────────────────────────── */
 
 /*
- * The 32-byte SHA-256 hash of the executable PT_LOAD segment, embedded
+ * The 32-byte SHA-256 hash of the read-only PT_LOAD range, embedded
  * by tools/lkl/scripts/embed_hash.py after linking.
  *
  * Placed in a dedicated section so the post-build script can locate
@@ -509,33 +467,27 @@ volatile const uint8_t __ipacc_text_hash[32] = {
 };
 
 /*
- * The FileSiz (bytes) of the executable PT_LOAD segment — how many bytes
- * of the executable mapping should be hashed at runtime.  Also patched
- * by embed_hash.py.
+ * Size (bytes) of the read-only range (.text + .rodata, up to .data)
+ * that should be hashed at runtime.  Patched by embed_hash.py.
  */
 __attribute__((section(".rodata.integrity"), aligned(4), used))
 volatile const uint32_t __ipacc_text_size = 0;
 
-/*
- * Verify code integrity by computing SHA-256 over the executable
- * mapping and comparing it against the build-time hash embedded in
- * __ipacc_text_hash.
- *
- * The executable mapping is located via /proc/self/maps, skipping
- * non-binary regions (vdso, vvar, dynamic linker, etc.).  The hash
- * covers the first __ipacc_text_size bytes of the mapping, which
- * corresponds to the PT_LOAD executable segment's FileSiz.
- *
- * Returns 0 on success, -1 if the hash doesn't match or the executable
- * region cannot be found.
- */
 int anti_integrity_check(void)
 {
 	unsigned long start, end;
 	struct sha256_ctx ctx;
 	uint8_t computed[32];
 	unsigned int hash_len;
-	int i;
+	unsigned long pos;
+	int i, j;
+
+	/* Three integrity symbols — were zero at build time */
+	struct {
+		unsigned long addr;
+		unsigned long size;
+	} skip[3];
+	struct { unsigned long a, s; } tmp;
 
 	if (find_our_exec_region(&start, &end) != 0) {
 		fprintf(stderr,
@@ -544,15 +496,80 @@ int anti_integrity_check(void)
 	}
 
 	hash_len = __ipacc_text_size;
-	if (hash_len == 0 || hash_len > (unsigned int)(end - start)) {
-		/* Fallback: hash the entire mapping if size not patched */
+	if (hash_len == 0 || hash_len > (unsigned int)(end - start))
 		hash_len = (unsigned int)(end - start);
+
+	/*
+	 * Skip ELF + program headers at start of mapping.
+	 * embed_hash.py already excluded them from hash_len.
+	 */
+	{
+		const uint8_t *elf = (const uint8_t *)start;
+		uint32_t e_phoff, e_phentsize;
+		uint16_t e_phnum;
+		memcpy(&e_phoff,     elf + 28, 4);
+		memcpy(&e_phentsize, elf + 42, 2);
+		memcpy(&e_phnum,     elf + 44, 2);
+		start += e_phoff + (unsigned long)e_phnum * e_phentsize;
 	}
 
+	/* Collect the three symbols patched by embed_hash.py */
+	skip[0].addr = (unsigned long)__ipacc_text_hash;
+	skip[0].size = 32;
+	skip[1].addr = (unsigned long)&__ipacc_text_size;
+	skip[1].size = 4;
+	skip[2].addr = (unsigned long)__ipacc_bp_guards;
+	skip[2].size = sizeof(__ipacc_bp_guards);
 
+	/* Sort by address so we hash in ascending order */
+	for (i = 0; i < 2; i++) {
+		for (j = i + 1; j < 3; j++) {
+			if (skip[j].addr < skip[i].addr) {
+				tmp.a = skip[i].addr; tmp.s = skip[i].size;
+				skip[i].addr = skip[j].addr;
+				skip[i].size = skip[j].size;
+				skip[j].addr = tmp.a;
+				skip[j].size = tmp.s;
+			}
+		}
+	}
 
+	/*
+	 * Hash around each symbol: real data up to the symbol,
+	 * then explicit zeros in its place — matching the build-time
+	 * state when embed_hash.py computed the reference hash.
+	 */
 	sha256_init(&ctx);
-	sha256_update(&ctx, (const void *)start, hash_len);
+	pos = start;
+
+	for (i = 0; i < 3; i++) {
+		/* Real data between previous and current symbol */
+		if (skip[i].addr > pos)
+			sha256_update(&ctx, (const void *)pos,
+				      skip[i].addr - pos);
+
+		/* Explicit zeros for the symbol itself */
+		if (skip[i].size > 0) {
+			uint8_t zbuf[512];
+			unsigned long n = skip[i].size;
+
+			memset(zbuf, 0, sizeof(zbuf));
+			while (n > 0) {
+				unsigned long k = n < sizeof(zbuf)
+						? n : sizeof(zbuf);
+				sha256_update(&ctx, zbuf, k);
+				n -= k;
+			}
+		}
+
+		pos = skip[i].addr + skip[i].size;
+	}
+
+	/* Remaining real data after the last symbol */
+	if (start + hash_len > pos)
+		sha256_update(&ctx, (const void *)pos,
+			      start + hash_len - pos);
+
 	sha256_final(&ctx, computed);
 
 	for (i = 0; i < 32; i++) {

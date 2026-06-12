@@ -99,15 +99,18 @@ $(OUTPUT)liblkl.a: $(OUTPUT)lib/liblkl-in.o $(OUTPUT)lib/lkl.o
 	$(QUIET_AR)$(AR) -rc $@ $^
 
 # rule to link programs
-# ipacc-ng: strip + UPX pack after linking
+# ipacc-ng: FILLBSS before HASH so embed_hash.py hashes the final PT_LOAD
+# layout.  ARM32 single-segment p_offset=0 means ELF + program headers
+# are inside the hashed range; FILLBSS modifies p_filesz in the program
+# header, so it must run first to avoid hash mismatch.
 $(OUTPUT)ipacc-ng/ipacc-ng$(EXESUF): $(OUTPUT)ipacc-ng/ipacc-ng-in.o $(OUTPUT)liblkl.a
 	$(QUIET_LINK)$(CC) $(LDFLAGS) -no-pie $(LDFLAGS_ipacc-ng/ipacc-ng-y) -o $@ $^ $(LDLIBS) $(LDLIBS_ipacc-ng/ipacc-ng-y)
+	@echo '  FILLBSS $@'
+	$(Q)$(CROSS_COMPILE)objcopy --set-section-flags .bss=alloc,load,contents,data $@
 	@echo '  HASH    $@'
 	$(Q)$(srctree)/tools/lkl/scripts/embed_hash.py $@ "$(CROSS_COMPILE)"
 	@echo '  STRIP   $@'
 	$(Q)$(STRIP) --strip-all $@
-	@echo '  FILLBSS $@'
-	$(Q)$(CROSS_COMPILE)objcopy --set-section-flags .bss=alloc,load,contents,data $@
 	@echo '  UPX     $@'
 	$(Q)$(srctree)/tools/lkl/bin/upx --best --lzma -q $@
 
