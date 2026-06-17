@@ -505,11 +505,25 @@ int anti_integrity_check(void)
 	 */
 	{
 		const uint8_t *elf = (const uint8_t *)start;
-		uint32_t e_phoff, e_phentsize;
-		uint16_t e_phnum;
-		memcpy(&e_phoff,     elf + 28, 4);
-		memcpy(&e_phentsize, elf + 42, 2);
-		memcpy(&e_phnum,     elf + 44, 2);
+		unsigned long e_phoff;
+		uint16_t e_phentsize, e_phnum;
+		uint8_t ei_class = elf[4]; /* EI_CLASS */
+
+		if (ei_class == 2) { /* ELFCLASS64 */
+			uint64_t phoff64;
+
+			memcpy(&phoff64,    elf + 32, 8);
+			memcpy(&e_phentsize, elf + 54, 2);
+			memcpy(&e_phnum,     elf + 56, 2);
+			e_phoff = (unsigned long)phoff64;
+		} else { /* ELFCLASS32 (or unknown — assume 32) */
+			uint32_t phoff32;
+
+			memcpy(&phoff32,    elf + 28, 4);
+			memcpy(&e_phentsize, elf + 42, 2);
+			memcpy(&e_phnum,     elf + 44, 2);
+			e_phoff = phoff32;
+		}
 		start += e_phoff + (unsigned long)e_phnum * e_phentsize;
 	}
 
