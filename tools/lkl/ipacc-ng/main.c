@@ -885,20 +885,13 @@ int main(int argc, char **argv)
 		return ERR_MEMORY;
 	}
 
-	/* 1.5 Anti-reverse-engineering early init (before any I/O) */
+	/* 2. Anti-reverse-engineering early init (before any I/O) */
 	anti_re_early_init();
 
-	/* 2. Parse command line and config file */
+	/* 3. Parse command line and config file */
 	if (ipacc_cfg_parse(&g_ctx->cfg, argc, argv) < 0) {
 		fprintf(stderr, "ipacc-ng: configuration parse failed\n");
 		ret = ERR_CFG_PARSE;
-		goto err_exit;
-	}
-
-	/* 3. Validate configuration */
-	if (ipacc_cfg_validate(&g_ctx->cfg) < 0) {
-		fprintf(stderr, "ipacc-ng: configuration validation failed\n");
-		ret = ERR_CFG_VALIDATE;
 		goto err_exit;
 	}
 
@@ -925,14 +918,21 @@ int main(int argc, char **argv)
 	check_license();
 	anti_timing_end(500000); /* 500 ms — single-step would take far longer */
 
-	/* 8. Initialize all subsystems */
+	/* 8. Validate configuration */
+	if (ipacc_cfg_validate(&g_ctx->cfg) < 0) {
+		fprintf(stderr, "ipacc-ng: configuration validation failed\n");
+		ret = ERR_CFG_VALIDATE;
+		goto err_exit;
+	}
+
+	/* 9. Initialize all subsystems */
 	if (ipacc_init(g_ctx) < 0) {
 		ipacc_log(LOG_ERR, "Initialization failed, exiting");
 		ret = ERR_GENERIC;
 		goto err_exit;
 	}
 
-	/* 8.5 Re-verify integrity after init (catches post-init tampering) */
+	/* 10. Re-verify integrity after init (catches post-init tampering) */
 	if (anti_integrity_check() < 0) {
 		ipacc_log(LOG_ERR, "Post-init integrity check failed");
 		ret = ERR_GENERIC;
@@ -940,10 +940,10 @@ int main(int argc, char **argv)
 	}
 	anti_bp_scan();
 
-	/* 9. Run main event loop (blocks until shutdown) */
+	/* 11. Run main event loop (blocks until shutdown) */
 	ipacc_run(g_ctx);
 
-	/* 11. Clean up and exit */
+	/* 12. Clean up and exit */
 	free(g_ctx);
 	g_ctx = NULL;
 
