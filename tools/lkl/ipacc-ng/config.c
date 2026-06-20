@@ -13,7 +13,6 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <getopt.h>
 #include <ctype.h>
 #include <errno.h>
 #include <arpa/inet.h>
@@ -21,63 +20,7 @@
 #include "config.h"
 #include "log.h"
 
-/* Command-line option IDs (must be > 255 to not conflict with short opts) */
-enum {
-	OPT_LAN = 256,
-	OPT_WAN,
-	OPT_WAN_BANDWIDTH,
-	OPT_WAN_RTT,
-	OPT_MAX_SESSIONS,
-	OPT_CC_ALGO,
-	OPT_CONNECT_TIMEOUT,
-	OPT_KEEPALIVE_TIMEOUT,
-	OPT_WAN_MTU,
-	OPT_IO_MODE,
-	OPT_LKL_MEMORY,
-	OPT_SCPS_TP,
-	OPT_PACING_BURST,
-	OPT_MAX_NON_TCP_PCT,
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
-	OPT_FORWARD_ONLY,
-#endif
-	OPT_LOG_LEVEL,
-	OPT_LOG_FILE,
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
-	OPT_TEST_MODE,
-	OPT_WAN_FD,
-#endif
-	OPT_CONFIG,
-};
 
-static struct option long_options[] = {
-	{"lan",               required_argument, 0, OPT_LAN},
-	{"wan",               required_argument, 0, OPT_WAN},
-	{"wan-bandwidth",     required_argument, 0, OPT_WAN_BANDWIDTH},
-	{"wan-rtt",           required_argument, 0, OPT_WAN_RTT},
-	{"max-tcp-connections", required_argument, 0, OPT_MAX_SESSIONS},
-	{"max-sessions",       required_argument, 0, OPT_MAX_SESSIONS},
-	{"cc-algo",           required_argument, 0, OPT_CC_ALGO},
-	{"connect-timeout",   required_argument, 0, OPT_CONNECT_TIMEOUT},
-	{"keepalive-timeout", required_argument, 0, OPT_KEEPALIVE_TIMEOUT},
-	{"wan-mtu",           required_argument, 0, OPT_WAN_MTU},
-	{"io-mode",           required_argument, 0, OPT_IO_MODE},
-	{"lkl-memory",        required_argument, 0, OPT_LKL_MEMORY},
-	{"scps-tp",           required_argument, 0, OPT_SCPS_TP},
-	{"pacing-burst",     required_argument, 0, OPT_PACING_BURST},
-	{"max-non-tcp-pct",  required_argument, 0, OPT_MAX_NON_TCP_PCT},
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
-	{"forward-only",     no_argument,       0, OPT_FORWARD_ONLY},
-#endif
-	{"log-level",         required_argument, 0, OPT_LOG_LEVEL},
-	{"log-file",          required_argument, 0, OPT_LOG_FILE},
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
-	{"test-mode",         no_argument,       0, OPT_TEST_MODE},
-	{"wan-fd",            required_argument, 0, OPT_WAN_FD},
-#endif
-	{"config",            required_argument, 0, OPT_CONFIG},
-	{"help",              no_argument,       0, 'h'},
-	{0, 0, 0, 0}
-};
 
 /* Safe integer parser: returns 0 on success, -1 on parse error or overflow */
 static int parse_int(const char *str, int *out)
@@ -156,7 +99,7 @@ static void set_defaults(struct ipacc_cfg *cfg)
 
 	/* TCP defaults */
 	cfg->tcp.max_sessions = 256;
-	strncpy(cfg->tcp.cc_algo, "bbr", sizeof(cfg->tcp.cc_algo) - 1);
+	cfg->tcp.channel_condition = 0;
 	cfg->tcp.connect_timeout_ms = 30000;
 	cfg->tcp.keepalive_timeout_ms = 120000;
 	cfg->tcp.keepalive_idle = 60;
@@ -180,9 +123,7 @@ static void set_defaults(struct ipacc_cfg *cfg)
 	cfg->qdisc.max_non_tcp_pct = 10;	/* 10% max non-TCP share */
 
 	/* Other defaults */
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	cfg->forward_only = 0;
-#endif
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	cfg->test_mode = 0;
 	cfg->net.wan_fd = -1;
@@ -283,9 +224,10 @@ int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path)
 				fprintf(stderr,
 					"config:%d: bad max_tcp_connections '%s'\n",
 					lineno, value);
+		} else if (!strcmp(key, "enable")) {
+			cfg->forward_only = strcmp(value, "true") ? 1 : 0;
 		} else if (!strcmp(key, "cc_algo")) {
-			strncpy(cfg->tcp.cc_algo, value,
-				sizeof(cfg->tcp.cc_algo) - 1);
+			cfg->tcp.channel_condition = atoi(value);
 		} else if (!strcmp(key, "connect_timeout")) {
 			cfg->tcp.connect_timeout_ms = atoi(value);
 		} else if (!strcmp(key, "keepalive_timeout")) {
@@ -300,11 +242,11 @@ int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path)
 				fprintf(stderr,
 					"config:%d: bad io_mode '%s'\n",
 					lineno, value);
-		} else if (!strcmp(key, "lkl_memory")) {
+		} else if (!strcmp(key, "memory")) {
 			cfg->lkl_memory_mb = (uint64_t)atoi(value);
 		} else if (!strcmp(key, "scps_tp")) {
 			cfg->tcp.scps_tp = atoi(value);
-		} else if (!strcmp(key, "pacing_burst")) {
+		} else if (!strcmp(key, "cp_buffer")) {
 			cfg->qdisc.pacing_burst = atoi(value);
 		} else if (!strcmp(key, "log_level")) {
 			lvl = parse_log_level(value);
@@ -329,49 +271,13 @@ int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path)
 
 static void print_usage(const char *prog)
 {
-	printf("Usage: %s [OPTIONS]\n"
+	printf("Usage: %s [-f <config-file>] [-h]\n"
 	       "\n"
-	       "Required:\n"
-	       "  -L, --lan <ifname>           LAN physical interface name\n"
-	       "  -W, --wan <ifname>           WAN physical interface name\n"
-	       "  -B, --wan-bandwidth <Mbps>   WAN bandwidth in Mbps"
-	       " (supports decimals)\n"
-	       "  -R, --wan-rtt <ms>           WAN RTT (ms)\n"
-	       "\n"
-	       "Optional:\n"
-	       "  -c, --config <file>          Config file path"
+	       "  -f, --config-file <file>   Config file path"
 	       " (default: ./ipacc-ng.conf)\n"
-	       "  -M, --max-tcp-connections <n>  Max concurrent TCP connections"
-	       " (default: 128)\n"
-	       "  -C, --cc-algo <algo>         Congestion control algorithm"
-	       " (default: bbr)\n"
-	       "  -t, --connect-timeout <ms>   Connection timeout ms"
-	       " (default: 30000)\n"
-	       "  -K, --keepalive-timeout <ms> Keepalive timeout ms"
-	       " (default: 120000)\n"
-	       "  -m, --wan-mtu <bytes>        WAN MTU (default: 1500)\n"
-	       "  -i, --io-mode <mode>         Access method: netmap|rawsock"
-	       " (default: netmap)\n"
-	       "  -E, --lkl-memory <mb>        LKL kernel memory"
-	       " (default: 0=auto)\n"
-	       "  -S, --scps-tp <0|1>          SCPS-TP Option 20"
-	       "  -b, --pacing-burst <bytes>   Max bytes per pacing tick"
-	       " (default: auto)\n"
-	       "  -N, --max-non-tcp-pct <pct>   Max non-TCP bandwidth share"
-	       " (%%), default: 10\n"
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
-	       "  -f, --forward-only          Transparent L2 bridge: forward all"
-	       " packets directly\n"
-#endif
-	       "  -l, --log-level <level>      Log level: debug|info|warn|err"
-	       " (default: info)\n"
-	       "  -F, --log-file <path>        Log file path"
-	       " (default: stderr)\n"
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
-	       "  -T, --test-mode              Test mode (no physical NICs)\n"
-	       "  --wan-fd <fd>                WAN file descriptor for test mode\n"
-#endif
-	       "  -h, --help                   Print this help\n",
+	       "  -h, --help            Print this help\n"
+	       "\n"
+	       "All runtime parameters must be specified in the config file.\n",
 	       prog);
 }
 
@@ -383,7 +289,7 @@ static void print_usage(const char *prog)
  *
  * Processing order:
  *   1. Set built-in defaults
- *   2. Locate config file path (--config on command line, or default)
+ *   2. Locate config file path (--config-file on command line, or default)
  *   3. Load config file (overrides defaults)
  *   4. Parse command line arguments (overrides config file)
  *
@@ -395,143 +301,29 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 
 	set_defaults(cfg);
 
-	/*
-	 * First pass: scan for --config to determine which config file to
-	 * load, and for -h/--help which must be handled immediately.
+	/* Scan for --config-file to determine which config file to load,
+	 * and for -h/--help which must be handled immediately.
 	 */
 	for (i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
 			print_usage(argv[0]);
 			exit(0);
 		}
-		if ((!strcmp(argv[i], "--config") || !strcmp(argv[i], "-c")) && i + 1 < argc) {
+		if ((!strcmp(argv[i], "--config-file") || !strcmp(argv[i], "-f")) && i + 1 < argc) {
 			strncpy(cfg->config_file, argv[i + 1],
 				sizeof(cfg->config_file) - 1);
 			cfg->config_file[sizeof(cfg->config_file) - 1] = '\0';
 		}
 	}
 
-	/* Load config file (may override defaults) */
+	/* Load config file (overrides defaults) */
 	ipacc_cfg_load_file(cfg, cfg->config_file);
 
 	/*
-	 * Second pass: parse all command line arguments with getopt_long.
-	 * These override any values set by the config file.
+	 * All runtime parameters come from the config file.
+	 * Command-line overrides are no longer accepted beyond
+	 * --config-file itself.
 	 */
-	optind = 1;
-	while (1) {
-		int opt;
-		int idx = 0;
-		int lvl;
-
-		opt = getopt_long(argc, argv, "hL:W:B:R:c:M:C:t:K:m:i:E:S:b:N:l:F:Tf",
-			  long_options, &idx);
-		if (opt == -1)
-
-			break;
-		switch (opt) {
-		case 'h':
-			print_usage(argv[0]);
-			exit(0);
-		case 'L': case OPT_LAN:
-			strncpy(cfg->net.lan_ifname, optarg,
-				sizeof(cfg->net.lan_ifname) - 1);
-			cfg->net.lan_ifname[
-				sizeof(cfg->net.lan_ifname) - 1] = '\0';
-			break;
-		case 'W': case OPT_WAN:
-			strncpy(cfg->net.wan_ifname, optarg,
-				sizeof(cfg->net.wan_ifname) - 1);
-			cfg->net.wan_ifname[
-				sizeof(cfg->net.wan_ifname) - 1] = '\0';
-			break;
-		case 'B': case OPT_WAN_BANDWIDTH: {
-			double tmp;
-
-			if (parse_double(optarg, &tmp) == 0)
-				cfg->qdisc.wan_bandwidth_bps =
-					(uint64_t)(tmp * 1000000.0);
-			break;
-		}
-		case 'R': case OPT_WAN_RTT: {
-			int tmp;
-
-			if (parse_int(optarg, &tmp) == 0)
-				cfg->qdisc.wan_rtt_ms = tmp;
-			break;
-		}
-		case 'M': case OPT_MAX_SESSIONS: {
-			int tmp;
-
-			if (parse_int(optarg, &tmp) == 0)
-				cfg->tcp.max_sessions = tmp << 1;
-			break;
-		}
-		case 'C': case OPT_CC_ALGO:
-			strncpy(cfg->tcp.cc_algo, optarg,
-				sizeof(cfg->tcp.cc_algo) - 1);
-			cfg->tcp.cc_algo[sizeof(cfg->tcp.cc_algo) - 1] = '\0';
-			break;
-		case 't': case OPT_CONNECT_TIMEOUT:
-			cfg->tcp.connect_timeout_ms = atoi(optarg);
-			break;
-		case 'K': case OPT_KEEPALIVE_TIMEOUT:
-			cfg->tcp.keepalive_timeout_ms = atoi(optarg);
-			break;
-		case 'm': case OPT_WAN_MTU:
-			cfg->net.wan_mtu = atoi(optarg);
-			break;
-		case 'i': case OPT_IO_MODE:
-			cfg->net.io_mode = parse_io_mode(optarg);
-			break;
-		case 'E': case OPT_LKL_MEMORY:
-			cfg->lkl_memory_mb = (uint64_t)atoi(optarg);
-			break;
-		case 'S': case OPT_SCPS_TP:
-			cfg->tcp.scps_tp = atoi(optarg);
-			break;
-		case 'b': case OPT_PACING_BURST:
-			cfg->qdisc.pacing_burst = atoi(optarg);
-			break;
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
-		case 'f': case OPT_FORWARD_ONLY:
-			cfg->forward_only = 1;
-			break;
-#endif
-		case 'N': case OPT_MAX_NON_TCP_PCT:
-			cfg->qdisc.max_non_tcp_pct = atoi(optarg);
-			break;
-		case 'l': case OPT_LOG_LEVEL:
-			lvl = parse_log_level(optarg);
-			if (lvl >= 0)
-				cfg->log.level = lvl;
-			break;
-		case 'F': case OPT_LOG_FILE:
-			strncpy(cfg->log.path, optarg,
-				sizeof(cfg->log.path) - 1);
-			cfg->log.path[sizeof(cfg->log.path) - 1] = '\0';
-			break;
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
-		case 'T': case OPT_TEST_MODE:
-			cfg->test_mode = 1;
-			break;
-		case OPT_WAN_FD:
-			cfg->net.wan_fd = atoi(optarg);
-			break;
-#endif
-		case 'c': case OPT_CONFIG:
-			/* Already handled in first pass, update for
-			 * consistency in case getopt encounters it again.
-			 */
-			strncpy(cfg->config_file, optarg,
-				sizeof(cfg->config_file) - 1);
-			cfg->config_file[sizeof(cfg->config_file) - 1] = '\0';
-			break;
-		default:
-			print_usage(argv[0]);
-			return -1;
-		}
-	}
 
 	return 0;
 }

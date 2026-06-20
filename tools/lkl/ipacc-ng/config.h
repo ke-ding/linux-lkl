@@ -21,7 +21,7 @@ struct ipacc_cfg_net {
 
 struct ipacc_cfg_tcp {
 	int	max_sessions;
-	char	cc_algo[16];
+	int	channel_condition;
 	int	connect_timeout_ms;
 	int	keepalive_timeout_ms;
 	int	keepalive_idle;
@@ -47,9 +47,9 @@ struct ipacc_cfg {
 	struct ipacc_cfg_tcp	tcp;
 	struct ipacc_cfg_qdisc	qdisc;
 	uint64_t		lkl_memory_mb;
+	int			forward_only;	/* bypass LKL, bridge LAN↔WAN */
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	int			test_mode;
-	int			forward_only;	/* bypass LKL, bridge LAN↔WAN */
 #endif
 	char			config_file[256];
 };

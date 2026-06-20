@@ -110,8 +110,8 @@ int wan_socket_setup(int fd, struct ipacc_ctx *ctx)
 	/* 1. Congestion control */
 	{
 		int ret = lkl_sys_setsockopt(fd, LKL_IPPROTO_TCP, LKL_TCP_CONGESTION,
-					     ctx->cfg.tcp.cc_algo,
-					     strlen(ctx->cfg.tcp.cc_algo) + 1);
+					     ctx->cfg.tcp.channel_condition ? "cubic" : "bbr",
+					     ctx->cfg.tcp.channel_condition ? 6 : 4);
 		if (ret < 0) {
 			ipacc_log(LOG_ERR, "wan: setsockopt(LKL_TCP_CONGESTION) failed: %s",
 				  lkl_strerror(ret));
@@ -476,8 +476,8 @@ int lkl_proxy_init(struct ipacc_ctx *ctx)
 	}
 	{
 		int ret = lkl_sys_setsockopt(ctx->wan_listen_fd, LKL_IPPROTO_TCP,
-					     LKL_TCP_CONGESTION, ctx->cfg.tcp.cc_algo,
-					     strlen(ctx->cfg.tcp.cc_algo) + 1);
+					     LKL_TCP_CONGESTION, ctx->cfg.tcp.channel_condition ? "cubic" : "bbr",
+					     ctx->cfg.tcp.channel_condition ? 6 : 4);
 		if (ret < 0) {
 			ipacc_log(LOG_ERR, "wan: setsockopt(LKL_TCP_CONGESTION) failed: %s",
 				  lkl_strerror(ret));

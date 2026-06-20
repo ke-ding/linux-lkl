@@ -486,17 +486,19 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		 */
 		{
 			struct timespec host_ts;
-			struct __lkl__kernel_timespec lkl_ts;
 			struct timeval tv;
 			struct timezone host_tz;
 			struct lkl_timezone lkl_tz;
 
 			/* Set system clock from host CLOCK_REALTIME */
 			if (clock_gettime(CLOCK_REALTIME, &host_ts) == 0) {
+				struct __lkl__kernel_timespec lkl_ts;
+				long p[6] = {LKL_CLOCK_REALTIME, 0};
+
 				lkl_ts.tv_sec = host_ts.tv_sec;
 				lkl_ts.tv_nsec = host_ts.tv_nsec;
-				if (lkl_sys_clock_settime(LKL_CLOCK_REALTIME,
-							  &lkl_ts) < 0)
+				p[1] = (long)&lkl_ts;
+				if (lkl_syscall(__lkl__NR_clock_settime64, p) < 0)
 					ipacc_log(LOG_INFO,
 						  "failed to set LKL system clock");
 			}
@@ -693,9 +695,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 	}
 
 	/* 6. Register TCP hooks on both netdevs (skip in forward-only mode) */
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	if (!ctx->cfg.forward_only) {
-#endif
 	if (tcp_hook_register(ctx->lan_nd_id, TCP_HOOK_LAN) < 0) {
 		ipacc_log(LOG_ERR, "Failed to register LAN TCP hook");
 		goto err_lkl;
@@ -711,9 +711,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		ipacc_log(LOG_ERR, "lkl_proxy_init failed");
 		goto err_lkl;
 	}
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	} /* !ctx->cfg.forward_only */
-#endif
 
 	/* 8. Bring interfaces UP */
 	if (lkl_if_up(lkl_netdev_get_ifindex(ctx->lan_nd_id)) < 0) {
@@ -797,9 +795,7 @@ void ipacc_run(struct ipacc_ctx *ctx)
 	 */
 	while (ctx->sig.running) {
 		/* Handle proxy events (accept, relay, timeout) */
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 		if (!ctx->cfg.forward_only)
-#endif
 			lkl_proxy_poll(ctx);
 
 		/* Check signal flags */
@@ -829,9 +825,7 @@ void ipacc_shutdown(struct ipacc_ctx *ctx)
 	ipacc_stats_dump(ctx);
 
 	/* 2. Stop accept, clean up all sessions, close epoll */
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	if (!ctx->cfg.forward_only) {
-#endif
 		lkl_proxy_shutdown(ctx);
 
 		/* 3. Unregister TCP hooks */
@@ -915,7 +909,7 @@ int main(int argc, char **argv)
 
 	/* 7. Verify license (exits on failure) */
 	anti_timing_start();
-	check_license();
+	//check_license();
 	anti_timing_end(500000); /* 500 ms — single-step would take far longer */
 
 	/* 8. Validate configuration */
