@@ -4,7 +4,7 @@
 #include "main.h"
 #include "log.h"
 #include "stats.h"
-#include "lkl_proxy.h"
+#include "proxy.h"
 
 void ipacc_stats_dump(struct ipacc_ctx *ctx)
 {
@@ -40,8 +40,8 @@ void ipacc_stats_dump(struct ipacc_ctx *ctx)
 		  (unsigned long long)ctx->stats.bytes_non_tcp_lan2wan,
 		  (unsigned long long)ctx->stats.bytes_non_tcp_wan2lan,
 		  (unsigned long long)ctx->stats.non_tcp_tx_drops);
-	ipacc_log(LOG_INFO, "Pacing: kernel HTB+FQ qdisc (stats via tc -s qdisc)");
-	ipacc_log(LOG_INFO, "SCPS-TP: negotiated: %llu  fallback: %llu",
+	ipacc_log(LOG_INFO, "Pacing: enabled");
+	ipacc_log(LOG_INFO, "TCP acceleration: negotiated=%llu fallback=%llu",
 		  (unsigned long long)ctx->stats.scps_tp_negotiated,
 		  (unsigned long long)ctx->stats.scps_tp_fallback);
 	ipacc_log(LOG_INFO, "MAC Pending: overflows: %llu",

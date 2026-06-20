@@ -43,7 +43,7 @@ void session_registry_init(struct session_registry *reg, int max_sessions)
 	reg->total_failed = 0;
 	reg->lock = lkl_mutex_alloc(0);
 	if (!reg->lock)
-		ipacc_log(LOG_ERR, "session_registry: lkl_mutex_alloc failed");
+		ipacc_log(LOG_ERR, "session_registry: mutex_alloc failed");
 }
 
 void session_registry_destroy(struct session_registry *reg)
@@ -339,7 +339,7 @@ void mac_pending_init(struct mac_pending_table *tbl)
 	tbl->count = 0;
 	tbl->lock = lkl_mutex_alloc(0);
 	if (!tbl->lock)
-		ipacc_log(LOG_ERR, "mac_pending: lkl_mutex_alloc failed");
+		ipacc_log(LOG_ERR, "mac_pending: mutex_alloc failed");
 }
 
 void mac_pending_destroy(struct mac_pending_table *tbl)

@@ -4,7 +4,6 @@
 #include <linux/stacktrace.h>
 #include <linux/sched/debug.h>
 
-#ifdef CONFIG_PRINTK
 #if defined(CONFIG_FRAME_POINTER) && !defined(__s390__)
 /*
  * Stack frame layout with frame pointers enabled. It should work all
@@ -59,7 +58,6 @@ void show_stack(struct task_struct *task, unsigned long *sp,
 			loglvl, cnt++, addr, (void *)addr);
 	}
 }
-#endif
 #endif
 
 void show_regs(struct pt_regs *regs)

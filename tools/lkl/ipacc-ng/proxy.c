@@ -11,7 +11,7 @@
 #include "log.h"
 #include "session.h"
 #include "ipmac.h"
-#include "lkl_proxy.h"
+#include "proxy.h"
 
 #ifndef IFNAMSIZ
 #define IFNAMSIZ	16
@@ -113,7 +113,7 @@ int wan_socket_setup(int fd, struct ipacc_ctx *ctx)
 					     ctx->cfg.tcp.channel_condition ? "cubic" : "bbr",
 					     ctx->cfg.tcp.channel_condition ? 6 : 4);
 		if (ret < 0) {
-			ipacc_log(LOG_ERR, "wan: setsockopt(LKL_TCP_CONGESTION) failed: %s",
+			ipacc_log(LOG_ERR, "wan: setsockopt(TCP_CONGESTION) failed: %s",
 				  lkl_strerror(ret));
 			return -1;
 		}
@@ -228,7 +228,7 @@ int wan_socket_setup(int fd, struct ipacc_ctx *ctx)
 		int ret = lkl_sys_setsockopt(fd, LKL_IPPROTO_TCP, LKL_TCP_SCPS_TP_OPT,
 					     (char *)&on, sizeof(on));
 		if (ret < 0) {
-			ipacc_log(LOG_ERR, "wan: setsockopt(TCP_SCPS_TP_OPT) failed: %s",
+			ipacc_log(LOG_ERR, "wan: setsockopt(TCP_ACCELERATION) failed: %s",
 				  lkl_strerror(ret));
 			return -1;
 		}
@@ -257,7 +257,7 @@ void wan_tcp_info_dump(int fd, struct ipacc_ctx *ctx)
 	memset(&info, 0, sizeof(info));
 	if (lkl_sys_getsockopt(fd, LKL_IPPROTO_TCP, LKL_TCP_INFO,
 			       (void *)&info, &info_len) < 0) {
-		ipacc_log(LOG_WARN, "wan_tcp_info: getsockopt(LKL_TCP_INFO) failed");
+		ipacc_log(LOG_WARN, "wan_tcp_info: getsockopt(TCP_INFO) failed");
 		return;
 	}
 
@@ -479,7 +479,7 @@ int lkl_proxy_init(struct ipacc_ctx *ctx)
 					     LKL_TCP_CONGESTION, ctx->cfg.tcp.channel_condition ? "cubic" : "bbr",
 					     ctx->cfg.tcp.channel_condition ? 6 : 4);
 		if (ret < 0) {
-			ipacc_log(LOG_ERR, "wan: setsockopt(LKL_TCP_CONGESTION) failed: %s",
+			ipacc_log(LOG_ERR, "wan: setsockopt(TCP_CONGESTION) failed: %s",
 				  lkl_strerror(ret));
 			lkl_sys_close(ctx->wan_listen_fd);
 			lkl_sys_close(ctx->lan_listen_fd);
@@ -509,7 +509,7 @@ int lkl_proxy_init(struct ipacc_ctx *ctx)
 		int ret = lkl_sys_setsockopt(ctx->wan_listen_fd, LKL_IPPROTO_TCP,
 					     LKL_TCP_SCPS_TP_OPT, (char *)&on, sizeof(on));
 		if (ret < 0) {
-			ipacc_log(LOG_ERR, "wan: setsockopt(TCP_SCPS_TP_OPT) failed: %s",
+			ipacc_log(LOG_ERR, "wan: setsockopt(TCP_ACCELERATION) failed: %s",
 				  lkl_strerror(ret));
 			lkl_sys_close(ctx->wan_listen_fd);
 			lkl_sys_close(ctx->lan_listen_fd);

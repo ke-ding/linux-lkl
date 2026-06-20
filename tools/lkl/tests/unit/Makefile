@@ -30,7 +30,7 @@ MODULE_SRCS += $(IPACC_DIR)/config.c
 MODULE_SRCS += $(IPACC_DIR)/log.c
 MODULE_SRCS += $(IPACC_DIR)/session.c
 MODULE_SRCS += $(IPACC_DIR)/tcp_hook.c
-MODULE_SRCS += $(IPACC_DIR)/lkl_proxy.c
+MODULE_SRCS += $(IPACC_DIR)/proxy.c
 MODULE_SRCS += $(IPACC_DIR)/stats.c
 
 MODULE_OBJS = $(MODULE_SRCS:.c=.o)
@@ -73,14 +73,14 @@ test_qdisc: test_qdisc.c test_common.h
 test_log: test_log.c test_common.h $(IPACC_DIR)/log.o
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/log.o $(LDFLAGS)
 
-test_stats: test_stats.c test_common.h $(IPACC_DIR)/stats.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/stats.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o $(LDFLAGS)
+test_stats: test_stats.c test_common.h $(IPACC_DIR)/stats.o $(IPACC_DIR)/proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/stats.o $(IPACC_DIR)/proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o $(LDFLAGS)
 
-test_proxy: test_proxy.c test_common.h $(IPACC_DIR)/tcp_hook.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/tcp_hook.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o $(LDFLAGS)
+test_proxy: test_proxy.c test_common.h $(IPACC_DIR)/tcp_hook.o $(IPACC_DIR)/proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/tcp_hook.o $(IPACC_DIR)/proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o $(LDFLAGS)
 
-test_scps: test_scps.c test_common.h $(IPACC_DIR)/config.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/stats.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o
-	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/config.o $(IPACC_DIR)/lkl_proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/stats.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o $(LDFLAGS)
+test_scps: test_scps.c test_common.h $(IPACC_DIR)/config.o $(IPACC_DIR)/proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/stats.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o
+	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< $(IPACC_DIR)/config.o $(IPACC_DIR)/proxy.o $(IPACC_DIR)/session.o $(IPACC_DIR)/stats.o $(IPACC_DIR)/log.o $(IPACC_DIR)/ipmac.o $(LDFLAGS)
 
 # Run all tests
 run: all

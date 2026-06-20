@@ -372,7 +372,7 @@ struct lkl_netdev *ipacc_netdev_create(struct ipacc_ctx *ctx,
 
 	nd_id = lkl_netdev_add(&adp->nd, &args);
 	if (nd_id < 0) {
-		ipacc_log(LOG_ERR, "lkl_netdev_add failed: %s",
+		ipacc_log(LOG_ERR, "netdev_add failed: %s",
 			  lkl_strerror(nd_id));
 		free(adp);
 		return NULL;

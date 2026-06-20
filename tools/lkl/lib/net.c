@@ -1048,19 +1048,16 @@ int lkl_flower_filter_add(int ifindex, uint32_t parent, uint32_t classid,
 	struct lkl_rtattr *tca_opt;
 	int fd, err;
 
-	lkl_printf("flower: ifindex=%d parent=0x%x classid=0x%x proto=%d\n",
-		   ifindex, parent, classid, ip_proto);
-
 	fd = lkl_netlink_sock(0);
 	if (fd < 0) {
-		lkl_printf("flower: netlink_sock failed: %s\n",
+		lkl_printf("classifier: netlink_sock failed: %s\n",
 			   lkl_strerror(fd));
 		return fd;
 	}
 
 	/* TCA_KIND = "flower" */
 	if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_KIND, "flower", 7)) {
-		lkl_printf("flower: addattr_l TCA_KIND failed\n");
+		lkl_printf("classifier: addattr_l TCA_KIND failed\n");
 		lkl_sys_close(fd);
 		return -1;
 	}
@@ -1069,7 +1066,7 @@ int lkl_flower_filter_add(int ifindex, uint32_t parent, uint32_t classid,
 	tca_opt = (struct lkl_rtattr *)((void *)&req.n +
 					LKL_NLMSG_ALIGN(req.n.nlmsg_len));
 	if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_OPTIONS, NULL, 0)) {
-		lkl_printf("flower: addattr_l TCA_OPTIONS start failed\n");
+		lkl_printf("classifier: addattr_l TCA_OPTIONS start failed\n");
 		lkl_sys_close(fd);
 		return -1;
 	}
@@ -1077,7 +1074,7 @@ int lkl_flower_filter_add(int ifindex, uint32_t parent, uint32_t classid,
 	/* TCA_FLOWER_CLASSID -- target class */
 	if (lkl_addattr_l(&req.n, sizeof(req), LKL_TCA_FLOWER_CLASSID, &classid,
 			  sizeof(classid))) {
-		lkl_printf("flower: addattr_l CLASSID failed\n");
+		lkl_printf("classifier: addattr_l CLASSID failed\n");
 		lkl_sys_close(fd);
 		return -1;
 	}
@@ -1088,7 +1085,7 @@ int lkl_flower_filter_add(int ifindex, uint32_t parent, uint32_t classid,
 		if (lkl_addattr_l(&req.n, sizeof(req),
 				  LKL_TCA_FLOWER_KEY_ETH_TYPE,
 				  &eth_type, sizeof(eth_type))) {
-			lkl_printf("flower: addattr_l ETH_TYPE failed\n");
+			lkl_printf("classifier: addattr_l ETH_TYPE failed\n");
 			lkl_sys_close(fd);
 			return -1;
 		}
@@ -1100,7 +1097,7 @@ int lkl_flower_filter_add(int ifindex, uint32_t parent, uint32_t classid,
 		if (lkl_addattr_l(&req.n, sizeof(req),
 				  LKL_TCA_FLOWER_KEY_IP_PROTO,
 				  &proto, sizeof(proto))) {
-			lkl_printf("flower: addattr_l IP_PROTO failed\n");
+			lkl_printf("classifier: addattr_l IP_PROTO failed\n");
 			lkl_sys_close(fd);
 			return -1;
 		}
@@ -1113,10 +1110,8 @@ int lkl_flower_filter_add(int ifindex, uint32_t parent, uint32_t classid,
 	lkl_sys_close(fd);
 
 	if (err < 0)
-		lkl_printf("flower: rtnl_talk failed: %s (%d)\n",
+		lkl_printf("classifier: rtnl_talk failed: %s (%d)\n",
 			   lkl_strerror(err), err);
-	else
-		lkl_printf("flower: filter added OK\n");
 
 	return err;
 }

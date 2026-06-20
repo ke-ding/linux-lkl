@@ -15,7 +15,7 @@
 #include "stats.h"
 #include "session.h"
 #include "tcp_hook.h"
-#include "lkl_proxy.h"
+#include "proxy.h"
 #include "license.h"
 #include "anti_re.h"
 #include <lkl/linux/netlink.h>
@@ -180,7 +180,7 @@ static int qdisc_setup(struct ipacc_ctx *ctx)
 
 	ifindex = lkl_netdev_get_ifindex(ctx->wan_nd_id);
 	if (ifindex < 0) {
-		ipacc_log(LOG_ERR, "qdisc: failed to get WAN ifindex");
+		ipacc_log(LOG_ERR, "pacing: failed to get WAN ifindex");
 		return -1;
 	}
 
@@ -205,7 +205,7 @@ static int qdisc_setup(struct ipacc_ctx *ctx)
 	/* 1. HTB root qdisc, default → non-TCP class 1:20 */
 	ret = lkl_htb_root_add(ifindex, nontcp_handle);
 	if (ret < 0) {
-		ipacc_log(LOG_ERR, "qdisc: HTB root add failed: %s",
+		ipacc_log(LOG_ERR, "pacing: root setup failed: %s",
 			  lkl_strerror(ret));
 		return ret;
 	}
@@ -214,7 +214,7 @@ static int qdisc_setup(struct ipacc_ctx *ctx)
 	ret = lkl_htb_class_add(ifindex, root_handle, inner_handle,
 				wan_bps, wan_bps, burst, burst, 0);
 	if (ret < 0) {
-		ipacc_log(LOG_ERR, "qdisc: inner class add failed: %s",
+		ipacc_log(LOG_ERR, "pacing: class setup failed: %s",
 			  lkl_strerror(ret));
 		return ret;
 	}
@@ -223,7 +223,7 @@ static int qdisc_setup(struct ipacc_ctx *ctx)
 	ret = lkl_htb_class_add(ifindex, inner_handle, tcp_handle,
 				tcp_rate, wan_bps, tcp_burst, burst, 1);
 	if (ret < 0) {
-		ipacc_log(LOG_ERR, "qdisc: TCP class add failed: %s",
+		ipacc_log(LOG_ERR, "pacing: TCP class setup failed: %s",
 			  lkl_strerror(ret));
 		return ret;
 	}
@@ -232,7 +232,7 @@ static int qdisc_setup(struct ipacc_ctx *ctx)
 	ret = lkl_htb_class_add(ifindex, inner_handle, nontcp_handle,
 				non_tcp_rate, wan_bps, non_tcp_burst, burst, 2);
 	if (ret < 0) {
-		ipacc_log(LOG_ERR, "qdisc: non-TCP class add failed: %s",
+		ipacc_log(LOG_ERR, "pacing: non-TCP class setup failed: %s",
 			  lkl_strerror(ret));
 		return ret;
 	}
@@ -240,13 +240,13 @@ static int qdisc_setup(struct ipacc_ctx *ctx)
 	/* 5. FQ leaf qdiscs on both leaf classes */
 	ret = lkl_qdisc_add(ifindex, "1:a", "fq");   /* minor 10 in hex */
 	if (ret < 0) {
-		ipacc_log(LOG_ERR, "qdisc: FQ on TCP class failed: %s",
+		ipacc_log(LOG_ERR, "pacing: scheduler on TCP failed: %s",
 			  lkl_strerror(ret));
 		return ret;
 	}
 	ret = lkl_qdisc_add(ifindex, "1:14", "fq");  /* minor 20 in hex */
 	if (ret < 0) {
-		ipacc_log(LOG_ERR, "qdisc: FQ on non-TCP class failed: %s",
+		ipacc_log(LOG_ERR, "pacing: scheduler on non-TCP failed: %s",
 			  lkl_strerror(ret));
 		return ret;
 	}
@@ -255,7 +255,7 @@ static int qdisc_setup(struct ipacc_ctx *ctx)
 	ret = lkl_flower_filter_add(ifindex, root_handle, tcp_handle, 6);
 	if (ret < 0)
 		ipacc_log(LOG_WARN,
-			  "qdisc: flower filter not available: %s",
+			  "pacing: classifier not available: %s",
 			  lkl_strerror(ret));
 
 	/*
@@ -265,7 +265,7 @@ static int qdisc_setup(struct ipacc_ctx *ctx)
 	 */
 
 	ipacc_log(LOG_INFO,
-		  "qdisc: HTB+FQ pacing on eth%d bw=%llubps tcp=%llubps "
+		  "pacing: configured on eth%d bw=%llubps tcp=%llubps "
 		  "non_tcp=%llubps burst=%llu pct=%d%%",
 		  ifindex,
 		  (unsigned long long)wan_bps,
@@ -425,7 +425,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		if (2 * bdp > SESS_BUF_MAX)
 			ipacc_log(LOG_INFO,
 				  "per-socket buffer capped at %lluMB: "
-				  "2*BDP=%.1fMB exceeds limit, "
+				  "buffer %.1fMB exceeds limit, "
 				  "single-flow throughput may be limited",
 				  (unsigned long long)(SESS_BUF_MAX >> 20),
 				  (double)(2 * bdp) / (1024.0 * 1024.0));
@@ -447,34 +447,30 @@ int ipacc_init(struct ipacc_ctx *ctx)
 			initcwnd = MAX_INITCWND;
 
 		ipacc_log(LOG_INFO,
-			  "BDP=%.2fMB per_socket_buf=%.2fMB "
-			  "max_sessions=%d initcwnd=%d "
-			  "tcp_mem=%llu/%llu/%llu pages kernel_mem=%lluMB",
+			  "Config: %.2fMB path, %.2fMB/socket, %d sessions, "
+			  "cwnd=%d, %lluMB memory",
 			  (double)bdp / (1024.0 * 1024.0),
 			  (double)per_buf / (1024.0 * 1024.0),
 			  n, initcwnd,
-			  (unsigned long long)(tcp_pages * 3 / 4),
-			  (unsigned long long)tcp_pages,
-			  (unsigned long long)(tcp_pages * 3 / 2),
 			  (unsigned long long)ctx->cfg.lkl_memory_mb);
 
 		if (auto_mem_mb > 2048)
 			ipacc_log(LOG_INFO,
 				  "auto-calc kernel memory %lluMB is large; "
 				  "consider reducing --max-tcp-connections or "
-				  "setting --lkl-memory explicitly",
+				  "setting --memory explicitly",
 				  (unsigned long long)auto_mem_mb);
 
 		/* 3. Initialize and start LKL kernel */
 		if (lkl_init(&lkl_host_ops) < 0) {
-			ipacc_log(LOG_ERR, "lkl_init failed");
+			ipacc_log(LOG_ERR, "init failed");
 			goto err_wan_netio;
 		}
 
 		snprintf(cmdline, sizeof(cmdline), "mem=%lluM",
 			 (unsigned long long)ctx->cfg.lkl_memory_mb);
 		if (lkl_start_kernel(cmdline) < 0) {
-			ipacc_log(LOG_ERR, "lkl_start_kernel failed: %s",
+			ipacc_log(LOG_ERR, "start_kernel failed: %s",
 				  cmdline);
 			goto err_wan_netio;
 		}
@@ -500,7 +496,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 				p[1] = (long)&lkl_ts;
 				if (lkl_syscall(__lkl__NR_clock_settime64, p) < 0)
 					ipacc_log(LOG_INFO,
-						  "failed to set LKL system clock");
+						  "failed to set system clock");
 			}
 
 			/* Sync timezone so kernel timestamps use local offset */
@@ -527,13 +523,13 @@ int ipacc_init(struct ipacc_ctx *ctx)
 			ret = lkl_sysctl("net.core.rmem_max", buf);
 			if (ret < 0) {
 				ipacc_log(LOG_ERR,
-					  "sysctl net.core.rmem_max=%s failed (%d)", buf, ret);
+					  "TCP recv buffer max failed (%d)", ret);
 				goto err_lkl;
 			}
 			ret = lkl_sysctl("net.core.wmem_max", buf);
 			if (ret < 0) {
 				ipacc_log(LOG_ERR,
-					  "sysctl net.core.wmem_max=%s failed (%d)", buf, ret);
+					  "TCP send buffer max failed (%d)", ret);
 				goto err_lkl;
 			}
 		}
@@ -548,7 +544,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		ret = lkl_sysctl("net.ipv4.tcp_rmem", buf);
 		if (ret < 0) {
 			ipacc_log(LOG_ERR,
-				  "sysctl net.ipv4.tcp_rmem=%s failed (%d)", buf, ret);
+				  "TCP recv buffer failed (%d)", ret);
 			goto err_lkl;
 		}
 
@@ -569,7 +565,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		ret = lkl_sysctl("net.ipv4.tcp_wmem", buf);
 		if (ret < 0) {
 			ipacc_log(LOG_ERR,
-				  "sysctl net.ipv4.tcp_wmem=%s failed (%d)", buf, ret);
+				  "TCP send buffer failed (%d)", ret);
 			goto err_lkl;
 		}
 
@@ -580,7 +576,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		ret = lkl_sysctl("net.ipv4.tcp_slow_start_after_idle", "0");
 		if (ret < 0) {
 			ipacc_log(LOG_ERR,
-				  "sysctl net.ipv4.tcp_slow_start_after_idle=0 failed (%d)", ret);
+				  "TCP idle restart failed (%d)", ret);
 			goto err_lkl;
 		}
 
@@ -593,7 +589,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		ret = lkl_sysctl("net.ipv4.tcp_timestamps", "1");
 		if (ret < 0) {
 			ipacc_log(LOG_ERR,
-				  "sysctl net.ipv4.tcp_timestamps=1 failed (%d)", ret);
+				  "TCP timestamps failed (%d)", ret);
 			goto err_lkl;
 		}
 
@@ -606,7 +602,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		ret = lkl_sysctl("net.ipv4.tcp_sack", "1");
 		if (ret < 0) {
 			ipacc_log(LOG_ERR,
-				  "sysctl net.ipv4.tcp_sack=1 failed (%d)", ret);
+				  "TCP SACK failed (%d)", ret);
 			goto err_lkl;
 		}
 
@@ -621,8 +617,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		ret = lkl_sysctl("net.ipv4.tcp_rto_min_us", buf);
 		if (ret < 0) {
 			ipacc_log(LOG_ERR,
-				  "sysctl net.ipv4.tcp_rto_min_us=%s failed (%d)",
-				  buf, ret);
+				  "TCP RTO minimum failed (%d)", ret);
 			goto err_lkl;
 		}
 
@@ -636,7 +631,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		ret = lkl_sysctl("net.ipv4.tcp_init_cwnd", buf);
 		if (ret < 0) {
 			ipacc_log(LOG_ERR,
-				  "sysctl net.ipv4.tcp_init_cwnd=%s failed (%d)", buf, ret);
+				  "TCP init cwnd failed (%d)", ret);
 			goto err_lkl;
 		}
 
@@ -657,7 +652,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		ret = lkl_sysctl("net.ipv4.tcp_limit_output_bytes", buf);
 		if (ret < 0) {
 			ipacc_log(LOG_ERR,
-				  "sysctl net.ipv4.tcp_limit_output_bytes=%s failed (%d)", buf, ret);
+				  "TCP output limit failed (%d)", ret);
 			goto err_lkl;
 		}
 
@@ -674,7 +669,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		ret = lkl_sysctl("net.ipv4.tcp_mem", buf);
 		if (ret < 0) {
 			ipacc_log(LOG_ERR,
-				  "sysctl net.ipv4.tcp_mem=%s failed (%d)", buf, ret);
+				  "TCP memory limit failed (%d)", ret);
 			goto err_lkl;
 		}
 
@@ -708,7 +703,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 
 	/* 7. Initialize proxy (epoll, listen sockets, session registry) */
 	if (lkl_proxy_init(ctx) < 0) {
-		ipacc_log(LOG_ERR, "lkl_proxy_init failed");
+		ipacc_log(LOG_ERR, "proxy_init failed");
 		goto err_lkl;
 	}
 	} /* !ctx->cfg.forward_only */
@@ -761,7 +756,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 
 	/* 10. Configure HTB+FQ qdisc */
 	if (qdisc_setup(ctx) < 0) {
-		ipacc_log(LOG_ERR, "qdisc_setup failed");
+		ipacc_log(LOG_ERR, "pacing setup failed");
 		goto err_proxy;
 	}
 
