@@ -92,6 +92,34 @@ static int parse_io_mode(const char *str)
 	return -1;
 }
 
+/* Parse MAC address string "aa:bb:cc:dd:ee:ff" into 6-byte array */
+static int parse_mac(const char *str, uint8_t mac[6])
+{
+	unsigned int m[6];
+	int i;
+
+	if (sscanf(str, "%x:%x:%x:%x:%x:%x",
+		   &m[0], &m[1], &m[2], &m[3], &m[4], &m[5]) != 6)
+		return -1;
+	for (i = 0; i < 6; i++) {
+		if (m[i] > 0xff)
+			return -1;
+		mac[i] = (uint8_t)m[i];
+	}
+	return 0;
+}
+
+/* Parse IPv4 address string "a.b.c.d" into uint32_t (network byte order) */
+static int parse_ip4(const char *str, uint32_t *ip)
+{
+	struct in_addr addr;
+
+	if (inet_pton(AF_INET, str, &addr) != 1)
+		return -1;
+	*ip = addr.s_addr;
+	return 0;
+}
+
 /* Set all configuration fields to their built-in defaults */
 static void set_defaults(struct ipacc_cfg *cfg)
 {
@@ -259,6 +287,48 @@ int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path)
 		} else if (!strcmp(key, "log_file")) {
 			strncpy(cfg->log.path, value,
 				sizeof(cfg->log.path) - 1);
+		} else if (!strcmp(key, "udp_tunnel")) {
+			cfg->tunnel.enabled = !strcmp(value, "true");
+		} else if (!strcmp(key, "tunnel_src_mac")) {
+			if (parse_mac(value, cfg->tunnel.src_mac) < 0)
+				fprintf(stderr,
+					"config:%d: bad tunnel_src_mac '%s'\n",
+					lineno, value);
+		} else if (!strcmp(key, "tunnel_dst_mac")) {
+			if (parse_mac(value, cfg->tunnel.dst_mac) < 0)
+				fprintf(stderr,
+					"config:%d: bad tunnel_dst_mac '%s'\n",
+					lineno, value);
+		} else if (!strcmp(key, "tunnel_src_ip")) {
+			if (parse_ip4(value, &cfg->tunnel.src_ip) < 0)
+				fprintf(stderr,
+					"config:%d: bad tunnel_src_ip '%s'\n",
+					lineno, value);
+		} else if (!strcmp(key, "tunnel_dst_ip")) {
+			if (parse_ip4(value, &cfg->tunnel.dst_ip) < 0)
+				fprintf(stderr,
+					"config:%d: bad tunnel_dst_ip '%s'\n",
+					lineno, value);
+		} else if (!strcmp(key, "tunnel_src_port")) {
+			int tmp;
+
+			if (parse_int(value, &tmp) == 0 &&
+			    tmp > 0 && tmp <= 65535)
+				cfg->tunnel.src_port = (uint16_t)tmp;
+			else
+				fprintf(stderr,
+					"config:%d: bad tunnel_src_port '%s'\n",
+					lineno, value);
+		} else if (!strcmp(key, "tunnel_dst_port")) {
+			int tmp;
+
+			if (parse_int(value, &tmp) == 0 &&
+			    tmp > 0 && tmp <= 65535)
+				cfg->tunnel.dst_port = (uint16_t)tmp;
+			else
+				fprintf(stderr,
+					"config:%d: bad tunnel_dst_port '%s'\n",
+					lineno, value);
 		} else {
 			fprintf(stderr, "config:%d: unknown key '%s'\n",
 				lineno, key);
@@ -384,6 +454,31 @@ int ipacc_cfg_validate(const struct ipacc_cfg *cfg)
 		fprintf(stderr,
 			"connect-timeout must be < keepalive-timeout\n");
 		return -1;
+	}
+
+	if (cfg->tunnel.enabled) {
+		static const uint8_t zero_mac[6] = {0};
+
+		if (!memcmp(cfg->tunnel.src_mac, zero_mac, 6)) {
+			fprintf(stderr,
+				"tunnel enabled but tunnel_src_mac not set\n");
+			return -1;
+		}
+		if (!memcmp(cfg->tunnel.dst_mac, zero_mac, 6)) {
+			fprintf(stderr,
+				"tunnel enabled but tunnel_dst_mac not set\n");
+			return -1;
+		}
+		if (cfg->tunnel.src_ip == 0 || cfg->tunnel.dst_ip == 0) {
+			fprintf(stderr,
+				"tunnel enabled but tunnel src/dst IP not set\n");
+			return -1;
+		}
+		if (cfg->tunnel.src_port == 0 || cfg->tunnel.dst_port == 0) {
+			fprintf(stderr,
+				"tunnel enabled but tunnel src/dst port not set\n");
+			return -1;
+		}
 	}
 
 	return 0;
