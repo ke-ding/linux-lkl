@@ -67,3 +67,14 @@
 - 网关以非测试模式启动（--io-mode rawsock），LAN 和 WAN 各使用一个 rawsock veth 接口
 - 测试参数（--bw --rtt --loss --jitter）需与目标信道规格一致
 - 网关测试结果与同带宽基线对比，计算加速效率 = 网关吞吐 / 基线吞吐
+# 测试模式与发布模式
+- 默认编译为测试模式（定义 `LKL_HOST_CONFIG_IPACC_TEST_MODE`），启用 `--test-mode` 和 `--wan-fd` 参数，用于socketpair方式的测试（无需物理网卡）
+- 发布模式需设置环境变量 `IPACC_RELEASE`，此时不定义测试宏，禁用测试相关参数
+# E2E测试注意事项
+- E2E测试（pytest）需要root权限，因为涉及网络命名空间、veth对、tc操作
+- 运行命令：`sudo pytest tools/lkl/tests/`
+- 单元测试不需要root：`make -C tools/lkl/tests/unit run`
+# 代码格式化
+- 项目根目录有 `.clang-format` 文件（Linux内核风格：tabs, 8空格缩进, 80列）
+- clang-format仅适用于 `tools/lkl/ipacc-ng/` 下的应用代码，不适用于内核源代码或内核补丁
+- 内核代码遵循Linux内核编码风格，由 `checkpatch.pl` 检查
