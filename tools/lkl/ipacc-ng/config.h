@@ -41,11 +41,22 @@ struct ipacc_cfg_qdisc {
 	int		wan_rtt_ms;
 };
 
+struct ipacc_cfg_udp_tunnel {
+	int	enabled;
+	uint8_t	src_mac[6];
+	uint8_t	dst_mac[6];
+	uint32_t src_ip;	/* network byte order */
+	uint32_t dst_ip;	/* network byte order */
+	uint16_t src_port;	/* host byte order */
+	uint16_t dst_port;	/* host byte order */
+};
+
 struct ipacc_cfg {
 	struct ipacc_cfg_log	log;
 	struct ipacc_cfg_net	net;
 	struct ipacc_cfg_tcp	tcp;
 	struct ipacc_cfg_qdisc	qdisc;
+	struct ipacc_cfg_udp_tunnel tunnel;
 	uint64_t		lkl_memory_mb;
 #ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	int			test_mode;

@@ -16,6 +16,7 @@
 #include "session.h"
 #include "tcp_hook.h"
 #include "proxy.h"
+#include "netio_udp_tunnel.h"
 #include <lkl/linux/netlink.h>
 #include <lkl/linux/rtnetlink.h>
 #include <lkl/linux/pkt_sched.h>
@@ -398,6 +399,22 @@ int ipacc_init(struct ipacc_ctx *ctx)
 			setsockopt(ctx->wan_netio->fd, SOL_SOCKET,
 				   SO_SNDBUF, &sndbuf, sizeof(sndbuf));
 		}
+	}
+
+	/* Wrap WAN netio with UDP tunnel if enabled */
+	if (ctx->cfg.tunnel.enabled) {
+		struct ipacc_netio *tun;
+
+		tun = ipacc_udp_tunnel_wrap(ctx->wan_netio, &ctx->cfg.tunnel);
+		if (!tun) {
+			ipacc_log(LOG_ERR, "Failed to create UDP tunnel");
+			goto err_wan_netio;
+		}
+		ctx->wan_netio = tun;
+		if (ctx->cfg.net.wan_mtu > UDP_TUNNEL_HDR_LEN)
+			ctx->cfg.net.wan_mtu -= UDP_TUNNEL_HDR_LEN;
+		ipacc_log(LOG_INFO, "UDP tunnel enabled, inner MTU=%d",
+			  ctx->cfg.net.wan_mtu);
 	}
 
 	/*

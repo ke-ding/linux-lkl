@@ -38,6 +38,12 @@ struct ipacc_stats {
 
 	/* Non-TCP forwarding drop counter */
 	uint64_t  non_tcp_tx_drops;
+
+	/* UDP tunnel statistics */
+	uint64_t  tunnel_tx_encap;
+	uint64_t  tunnel_rx_decap;
+	uint64_t  tunnel_rx_drop_short;
+	uint64_t  tunnel_rx_drop_bad;
 };
 
 void ipacc_stats_dump(struct ipacc_ctx *ctx);
