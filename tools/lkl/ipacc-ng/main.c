@@ -489,12 +489,11 @@ int ipacc_init(struct ipacc_ctx *ctx)
 			/* Set system clock from host CLOCK_REALTIME */
 			if (clock_gettime(CLOCK_REALTIME, &host_ts) == 0) {
 				struct __lkl__kernel_timespec lkl_ts;
-				long p[6] = {LKL_CLOCK_REALTIME, 0};
 
 				lkl_ts.tv_sec = host_ts.tv_sec;
 				lkl_ts.tv_nsec = host_ts.tv_nsec;
-				p[1] = (long)&lkl_ts;
-				if (lkl_syscall(__lkl__NR_clock_settime64, p) < 0)
+				if (lkl_sys_clock_settime(LKL_CLOCK_REALTIME,
+							  &lkl_ts) < 0)
 					ipacc_log(LOG_INFO,
 						  "failed to set system clock");
 			}
