@@ -95,7 +95,7 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 	/* Classify for five-tuple lookup */
 	classify_packet(frame, frame_len, &info);
 
-	if (info.pkt_type != PKT_TCP) {
+	if (info.pkt_type != PKT_TCP || adp->ctx->cfg.forward_only) {
 		if (adp->role == NETIO_ROLE_WAN) {
 			int rc = ipacc_netio_tx(adp->ctx->wan_netio,
 				 frame, frame_len);
