@@ -17,7 +17,7 @@ Scenario: 网关启动时成功绑定 LAN 与 WAN 两块物理网卡
   Given 主机有两块可用物理网卡 eth0 和 eth1
     And eth0 连接到 LAN 网络
     And eth1 连接到 WAN 网络
-  When 以 --lan-if eth0 --wan-if eth1 参数启动网关
+  When 以 -f ipacc-ng.conf (lan=eth0, wan=eth1) 参数启动网关
   Then 网关进程正常启动，无接口绑定错误
     And 日志显示 LAN 接口 eth0 和 WAN 接口 eth1 均已成功打开
 ```
@@ -25,7 +25,7 @@ Scenario: 网关启动时成功绑定 LAN 与 WAN 两块物理网卡
 ```
 Scenario: 指定不存在的接口名时启动失败
   Given 主机不存在接口 eth99
-  When 以 --lan-if eth99 --wan-if eth0 参数启动网关
+  When 以 -f ipacc-ng.conf (lan=eth99, wan=eth0) 参数启动网关
   Then 网关启动失败并返回非零退出码
     And 错误日志明确指示 eth99 不可用
 ```
@@ -377,40 +377,40 @@ Scenario: 发送速率不超过配置的 WAN 带宽
 Scenario: 速率控制模块初始化后正常运作
   Given 网关已正常启动
   When 查询速率控制模块状态
-  Then token bucket 已初始化
-    And 当前令牌数 ≥ 0
-    And 速率控制模块已关联到 WAN 出口
+  Then 内核 HTB+FQ qdisc 已初始化
+    And HTB class 速率已配置
+    And qdisc 已关联到 WAN 出口
 ```
 
-### @FR-4.12 RED 丢包机制
+### @FR-4.12 qdisc 丢包机制
 
 ```
-Scenario: 速率超限时通过 RED 方式丢包
+Scenario: 速率超限时通过 qdisc 方式丢包
   Given 配置 WAN 速率为 10 Mbps
-    And RED min_th=50%, max_th=90%, max_p=10%
+    And HTB+FQ qdisc 已配置
   When 发送速率持续超过 10 Mbps
-  Then WAN 出口出现随机丢包（非尾部批量丢包）
+  Then WAN 出口出现 qdisc 丢包
     And 丢包概率随队列深度增加而上升
     And 各 TCP 流的丢包分布大致均匀
 
-> **说明**: 均匀性验证方法——统计每条 TCP 流的丢包数，单流丢包占比不超过该流流量占比 ±20%。需 RED 每流丢包计数器支持。
+> **说明**: 均匀性验证方法——统计每条 TCP 流的丢包数，单流丢包占比不超过该流流量占比 ±20%。需 qdisc per-class 统计计数器支持。
 ```
 
-### @FR-4.13 RED 参数可配置
+### @FR-4.13 qdisc 参数可配置
 
 ```
-Scenario: RED 最小阈值参数生效
-  Given 配置 RED min_th=30%, max_th=90%, max_p=10%
-    And RED 丢包计数器可查询
-  When 队列占用 < 30% × 带宽
-  Then RED 丢包计数器为 0（不触发任何 RED 丢包）
+Scenario: qdisc 丢包阈值参数生效
+  Given 配置文件中设置 qdisc 参数
+    And qdisc 丢包计数器可查询
+  When 队列占用 < 丢包阈值
+  Then qdisc 丢包计数器为 0（不触发任何丢包）
 ```
 
 ```
-Scenario: RED 最大丢包概率参数生效
-  Given 配置 RED min_th=50%, max_th=90%, max_p=5%
-  When 队列占用 ≥ 90% × 带宽
-  Then 丢包概率不超过 max_p（5%）
+Scenario: qdisc 最大丢包概率参数生效
+  Given 配置文件中设置 qdisc 最大丢包概率为 5%
+  When 队列占用达到上限
+  Then 丢包概率不超过配置的最大值（5%）
 ```
 
 ### @FR-4.14 全流量速率控制
@@ -428,7 +428,7 @@ Scenario: 非 TCP 流量同样受速率控制
 ```
 Scenario: 启用 TCP 优先发送后 TCP 获得更多带宽
   Given 配置 WAN 速率为 100 Mbps
-    And 启用 TCP 优先发送开关（--tcp-priority on）
+    And 配置文件中启用 tcp_priority=yes
   When TCP 流与 UDP 流同时竞争 WAN 出口带宽（两者均满载）
   Then TCP 流实际吞吐 > UDP 流实际吞吐
     And 总出口速率 ≤ 100 Mbps
@@ -448,7 +448,7 @@ Scenario: 关闭 TCP 优先发送时所有流量公平竞争
 Scenario: 配置最小非 TCP 带宽占比后 UDP 获得保证带宽
   Given 配置 WAN 速率为 100 Mbps
     And 启用 TCP 优先发送
-    And 最小非 TCP 带宽占比为 20%
+    And 配置文件中 max_non_tcp_pct=20
   When TCP 持续满载，同时 UDP 流需要 25 Mbps
   Then UDP 至少获得 20 Mbps（20% × 100 Mbps）
 ```
@@ -456,8 +456,8 @@ Scenario: 配置最小非 TCP 带宽占比后 UDP 获得保证带宽
 ```
 Scenario: 非 TCP 流量需求低于保证带宽时不浪费
   Given 配置 WAN 速率为 100 Mbps
-    And 启用 TCP 优先发送
-    And 最小非 TCP 带宽占比为 20%
+    And 配置文件中启用 TCP 优先发送
+    And 配置文件中 max_non_tcp_pct=20
   When UDP 仅使用 5 Mbps
   Then TCP 可使用剩余 95 Mbps
     And UDP 的 5 Mbps 不被限制
@@ -644,7 +644,7 @@ Scenario: 通过配置文件配置选项
 
 ```
 Scenario: 缺少必须参数时启动失败
-  Given 未指定 --wan-rtt 参数
+  Given 配置文件中未指定 wan_rtt
   When 启动网关
   Then 启动失败并返回非零退出码
     And 错误信息明确列出缺失的必须参数
@@ -652,7 +652,7 @@ Scenario: 缺少必须参数时启动失败
 
 ```
 Scenario: 指定全部必须参数后正常启动
-  Given 指定了 --lan-if, --wan-if, --wan-rtt, --wan-bw
+  Given 指定了配置文件中的 lan, wan, wan_rtt, wan_bw
   When 启动网关
   Then 网关正常启动
 ```
@@ -661,21 +661,21 @@ Scenario: 指定全部必须参数后正常启动
 
 ```
 Scenario: 自定义监听端口生效
-  Given 配置 --listen-port 8080
+  Given 配置文件中 listen_port=8080
   When 网关启动并接受连接
   Then LAN 口仅代理目的端口 8080 的 TCP 流量
 ```
 
 ```
 Scenario: 自定义拥塞控制算法生效
-  Given 配置 --cc-algo cubic
+  Given 配置文件中 cc_algo=cubic
   When 建立 WAN 侧 TCP 连接
   Then WAN socket 的拥塞控制算法为 cubic
 ```
 
 ```
 Scenario: 自定义 keepalive 参数生效
-  Given 配置 --keepalive-time 120 --keepalive-probes 5 --keepalive-intvl 15
+  Given 配置文件中 keepalive_time=120, keepalive_probes=5, keepalive_intvl=15
   When 建立 WAN 侧 TCP 连接
   Then WAN socket 的 TCP_KEEPIDLE = 120s
     And TCP_KEEPCNT = 5
@@ -684,18 +684,16 @@ Scenario: 自定义 keepalive 参数生效
 
 ```
 Scenario: 自定义 WAN MTU 生效
-  Given 配置 --wan-mtu 1400
+  Given 配置文件中 wan_mtu=1400
   When 建立 WAN 侧 TCP 连接并发送数据
   Then WAN socket 的 MSS ≤ 1360（1400 - IP/TCP 头）
 ```
 
 ```
-Scenario: 自定义 RED 参数生效
-  Given 配置 --red-min-th 30 --red-max-th 80 --red-max-p 5
-  When 查询速率控制模块 RED 参数
-  Then RED min_th = 30%
-    And RED max_th = 80%
-    And RED max_p = 5%
+Scenario: 自定义 qdisc 参数生效
+  Given 配置文件中设置 max_non_tcp_pct 和 pacing_burst 参数
+  When 查询 qdisc 配置参数
+  Then qdisc 参数与配置文件中的设置一致
 ```
 
 ### @FR-7.4 运行时统计查询
@@ -908,7 +906,7 @@ Scenario: 达到最大 session 数后拒绝新连接且进程稳定
 
 ```
 Scenario: 非目标端口 TCP 流量不被代理
-  Given 网关配置 --listen-port 8080
+  Given 配置文件中 listen_port=8080
     And 存在发往端口 22（SSH）的 TCP 流量
   When TCP 流量到达网关
   Then 目的端口 22 的流量被直接 L2 转发
@@ -985,8 +983,8 @@ Scenario: 同一主机多实例互不干扰
 | FR-4.9 | Nagle 禁用 (1 scenario) |
 | FR-4.10 | PMTU 自动探测 (1 scenario) |
 | FR-4.11 | 发送速率控制 (2 scenarios) |
-| FR-4.12 | RED 丢包机制 (1 scenario) |
-| FR-4.13 | RED 参数可配置 (2 scenarios) |
+| FR-4.12 | qdisc 丢包机制 (1 scenario) |
+| FR-4.13 | qdisc 参数可配置 (2 scenarios) |
 | FR-4.14 | 全流量速率控制 (1 scenario) |
 | FR-4.15 | TCP 流量优先发送 (2 scenarios) |
 | FR-4.16 | 最小非 TCP 带宽占比 (2 scenarios) |
@@ -1001,7 +999,7 @@ Scenario: 同一主机多实例互不干扰
 | FR-6.6 | 双向独立数据缓冲 (1 scenario) |
 | FR-7.1 | 启动参数与配置文件 (2 scenarios) |
 | FR-7.2 | 必须参数校验 (2 scenarios) |
-| FR-7.3 | 可选参数生效 (5 scenarios: listen-port, cc-algo, keepalive, WAN MTU, RED) |
+| FR-7.3 | 可选参数生效 (5 scenarios: listen-port, cc-algo, keepalive, WAN MTU, qdisc) |
 | FR-7.4 | 运行时统计查询 (1 scenario) |
 | FR-8.1 | 分级日志 (2 scenarios) |
 | FR-8.2 | 日志输出目标 (2 scenarios) |

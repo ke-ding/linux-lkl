@@ -1,4 +1,4 @@
-# SCPS-TP 透明网关概要设计文档 v3
+# SCPS-TP 透明网关概要设计文档 v4
 
 ## 1. 引言
 
@@ -9,7 +9,7 @@
 ### 1.2 设计输入
 
 - [SCPS-TP 透明网关需求分析文档 v2](./scps-tp-requirements-analysis.md)
-- [SCPS-TP 透明网关详细设计文档 v2](./scps-tp-detailed-design.md)
+- [SCPS-TP 透明网关详细设计文档 v4](./scps-tp-detailed-design.md)
 - [SCPS-TP 透明网关测试策略与计划](./scps-tp-test-strategy-plan.md)
 - LKL 现有代码库架构（`tools/lkl/lib/`、`tools/lkl/include/`）
 - Linux LKL virtio_net 框架
@@ -26,12 +26,12 @@
 - TCP 流量劫持使用自定义 L2 netdev hook（LAN 和 WAN 两侧 netdev 均需），不使用 netfilter REDIRECT/TPROXY
 - 所有代理 socket（LAN 侧和 WAN 侧）均使用 `IP_TRANSPARENT` 绑定非本地 IP 地址
 - LKL 内核无 SCPS-TP TCP Option 20 支持，需新增实现
-- WAN 出口需实现速率控制模块，管控全部流量（TCP + 非TCP），超限时采用 RED 丢包
+- WAN 出口通过内核侧 HTB+FQ qdisc 实现速率控制，管控全部流量（TCP + 非TCP），超限时 HTB 调度丢包
 - 支持 TCP 流量优先调度和最小非TCP带宽保留
 - v1.0 仅支持 IPv4（架构预留 IPv6 扩展空间，但当前不实现）
 - 支持 x86_32/x86_64/arm/arm64 多平台交叉编译（复用 LKL 现有构建体系）
 - gw↔gw 通信使用标准 TCP 协议，无私有头部
-- 运行时模型为 4 线程：主线程（epoll 代理循环 + rate_ctl drain）、LKL 内核线程、LAN poll 线程、WAN poll 线程。物理 I/O 由 LKL poll 线程通过 netio 适配层驱动，主机主循环不直接 poll 物理网卡
+- 运行时模型为 4 线程：主线程（epoll 代理循环）、LKL 内核线程、LAN poll 线程、WAN poll 线程。物理 I/O 由 LKL poll 线程通过 netio 适配层驱动，主机主循环不直接 poll 物理网卡
 - LAN/WAN 物理网卡分别由独立的 LKL poll 线程轮询，包分类和非 TCP 转发在 netio 适配层的 `ops->rx()` / `ops->tx()` 中完成
 - VLAN 帧（802.1Q/802.1ad）须原样透传，TCP 出向帧须重建原始 VLAN 标签
 - 启动时须检测 LKL 内核关键特性（`CONFIG_TCP_SCPS_TP`、`CONFIG_IP_TRANSPARENT_PROXY`、`CONFIG_LKL_TCP_PROXY`），缺失时记录 WARN 或拒绝启动
@@ -80,26 +80,28 @@
  |  +------------------------------------------------------------------+  |
  |  | LAN netio Adapter (netio.c)                                      |  |
  |  |  ┌─ ops->rx():                                                  |  |
- |  |  │  1. netmap/rawsock 从 LAN NIC 读 L2 帧                       |  |
+ |  |  │  1. netmap/rawsock/fd 从 LAN NIC 读 L2 帧                    |  |
  |  |  │  2. classify_packet() → TCP / 非TCP                          |  |
- |  |  │  3. 非TCP: 直接 rate_ctl_enqueue() → WAN NIC                 |  |
- |  |  │  4. TCP SYN: mac_pending_store() + 返回帧给 LKL              |  |
+ |  |  │  3. 非TCP: AF_PACKET raw socket → WAN NIC (经内核 qdisc)     |  |
+ |  |  │  4. TCP SYN: ipmac_update() + mac_pending_store()             |  |
+ |  |  │     + 返回帧给 LKL                                           |  |
  |  |  └─ ops->tx():                                                  |  |
- |  |     1. session_lookup → MAC 头重写                               |  |
- |  |     2. 直接发出到 LAN NIC (不经过 rate_ctl)                     |  |
+ |  |     1. ipmac_lookup() → MAC 头重写                               |  |
+ |  |     2. 直接发出到 LAN NIC                                       |  |
  |  +------------------------------------------------------------------+  |
  |                                                                        |
  |  Thread: WAN poll (LKL virtio_net)                                     |
  |  +------------------------------------------------------------------+  |
  |  | WAN netio Adapter (netio.c)                                      |  |
  |  |  ┌─ ops->rx():                                                  |  |
- |  |  │  1. netmap/rawsock 从 WAN NIC 读 L2 帧                       |  |
+ |  |  │  1. netmap/rawsock/fd 从 WAN NIC 读 L2 帧                    |  |
  |  |  │  2. classify_packet() → TCP / 非TCP                          |  |
- |  |  │  3. 非TCP: 直接发出到 LAN NIC (不经过 rate_ctl)              |  |
- |  |  │  4. TCP SYN: mac_pending_store() + 返回帧给 LKL              |  |
+ |  |  │  3. 非TCP: 直接发出到 LAN NIC (不经过速率控制)               |  |
+ |  |  │  4. TCP SYN: ipmac_update() + mac_pending_store()             |  |
+ |  |  │     + 返回帧给 LKL                                           |  |
  |  |  └─ ops->tx():                                                  |  |
- |  |     1. session_lookup → MAC 头重写 + VLAN 重建                  |  |
- |  |     2. 若命中: rate_ctl_enqueue() → WAN NIC                     |  |
+ |  |     1. ipmac_lookup() → MAC 头重写 + VLAN 重建                  |  |
+ |  |     2. 若命中: 经内核 HTB+FQ qdisc → WAN NIC                   |  |
  |  |     3. 若未命中(stale): tx_stale_drop++ → 丢弃                  |  |
  |  +------------------------------------------------------------------+  |
  |                                                                        |
@@ -113,48 +115,53 @@
  |  |  +--------+----------+  +--------+----------+                    |  |
  |  |           |                      |                                |  |
  |  |  +--------v----------------------v----------+                    |  |
- |  |  | TCP Proxy Engine (lkl_proxy.c)          |                    |  |
+ |  |  | TCP Proxy Engine (proxy.c)              |                    |  |
  |  |  | - 三段 TCP 模型 (IP_TRANSPARENT)        |                    |  |
  |  |  | - SCPS-TP Option 20 (kernel patch)      |                    |  |
  |  |  | - Session 状态机 + 双向 relay           |                    |  |
  |  |  +-----------------------------------------+                    |  |
+ |  |                                                                |  |
+ |  |  +--------------------------------------------------------+    |  |
+ |  |  | Kernel HTB+FQ Qdisc (WAN 出口速率控制)                 |    |  |
+ |  |  | - 三层 HTB: root→inner(100%)→TCP class + non-TCP class |    |  |
+ |  |  | - cls_flower TCP 分类                                   |    |  |
+ |  |  | - FQ 子 qdisc 每 class                                  |    |  |
+ |  |  +--------------------------------------------------------+    |  |
  |  +------------------------------------------------------------------+  |
  |                                                                        |
  |  Thread: main                                                          |
  |  +------------------------------------------------------------------+  |
  |  |  ┌─ epoll 代理事件循环 (新连接 accept + 数据 relay + 超时扫描)   |  |
- |  |  ├─ rate_ctl_drain() (WAN 队列积压出队)                          |  |
  |  |  ├─ 信号处理 (SIGTERM/SIGINT/SIGUSR1)                            |  |
  |  |  └─ Config & Monitor/Stats                                       |  |
  |  +------------------------------------------------------------------+  |
  |                                                                        |
  |  Shared:                                                               |
  |  +------------------------------------------------------------------+  |
- |  | MAC Pending Table: SYN 帧 MAC 暂存 → accept 后 session 获取       |  |
- |  | Session Registry: hash table (4096 bucket + 3-entry LRU cache)   |  |
- |  | Rate Control: Token Bucket + RED (LAN poll/WAN poll/main 并发访问)|  |
+ |  | IP-MAC Table (ipmac.c): 256-bucket hash + 8-slot CLOCK cache    |  |
+ |  | MAC Pending Table: SYN 帧五元组暂存 → accept 后 session 获取    |  |
+ |  | Session Registry: hash table (4096 bucket)                      |  |
  |  +------------------------------------------------------------------+  |
  +------------------------------------------------------------------------+
 ```
 
 **数据流总览：**
 
-1. **LAN poll 线程** 从 LAN NIC 读取原始 L2 帧（netmap/rawsock）
+1. **LAN poll 线程** 从 LAN NIC 读取原始 L2 帧（netmap/rawsock/fd）
 2. **包分类** 在 netio 适配层 `ops->rx()` 中完成（L2→L3→L4 解析），分离 TCP / 非TCP
-3. **非 TCP 流量 (LAN→WAN)**：LAN netio `ops->rx()` 中直接 `rate_ctl_enqueue()` → WAN NIC
+3. **非 TCP 流量 (LAN→WAN)**：LAN netio `ops->rx()` 中通过 AF_PACKET raw socket 发出，经内核 HTB+FQ qdisc 调度后到达 WAN NIC
 4. **非 TCP 流量 (WAN→LAN)**：WAN netio `ops->rx()` 中直接发出到 LAN NIC（不经过速率控制）
-5. **TCP 流量 (入口)**：所有 TCP 帧（SYN 和数据包）返回给 LKL virtio netdev，进入 LKL TCP/IP 协议栈。**TCP SYN 帧同时**通过 `mac_pending_store()` 暂存原始 MAC 地址
+5. **TCP 流量 (入口)**：所有 TCP 帧（SYN 和数据包）返回给 LKL virtio netdev，进入 LKL TCP/IP 协议栈。**TCP SYN 帧同时**通过 `ipmac_update()` 更新 IP→MAC 映射表和 `mac_pending_store()` 暂存五元组
 6. TCP 包被两侧 netdev 上的 tcp_hook 设置 `pkt_type = PACKET_HOST`，投递到本地代理 socket。**SYN 包**由 listen socket accept 创建新 session；**非 SYN 数据包**由 LKL TCP 协议栈根据四元组 demux 到对应的已建立 socket
-7. 代理执行三段 TCP 模型（全部使用原始 host IP + `IP_TRANSPARENT`）。accept 完成后通过 `mac_pending_lookup()` 获取原始 MAC 地址存入 session
-8. **TCP 出向 (WAN)**：WAN netio `ops->tx()` 中 session_lookup → MAC 头重写（含 VLAN 重建）→ `rate_ctl_enqueue()` → WAN NIC。session 已关闭的 stale 分组在此丢弃
-9. **TCP 出向 (LAN)**：LAN netio `ops->tx()` 中 session_lookup → MAC 头重写 → 直接发出到 LAN NIC（不经过速率控制）
-10. **rate_ctl_drain()** 由主线程驱动，将 WAN 出口队列中积压的分组批量写出到 WAN NIC
-11. **主线程 epoll 循环** 处理新连接 accept、双向数据 relay、session 超时扫描
+7. 代理执行三段 TCP 模型（全部使用原始 host IP + `IP_TRANSPARENT`）。accept 完成后通过 `mac_pending_lookup()` 获取五元组匹配，再由 `ipmac_lookup()` 获取原始 MAC 地址存入 session
+8. **TCP 出向 (WAN)**：WAN netio `ops->tx()` 中 `ipmac_lookup()` → MAC 头重写（含 VLAN 重建）→ 经内核 HTB+FQ qdisc → WAN NIC。session 已关闭的 stale 分组在此丢弃
+9. **TCP 出向 (LAN)**：LAN netio `ops->tx()` 中 `ipmac_lookup()` → MAC 头重写 → 直接发出到 LAN NIC（不经过速率控制）
+10. **主线程 epoll 循环** 处理新连接 accept、双向数据 relay、session 超时扫描
 
 **关键设计点：**
 - 物理 I/O 全部由 LKL poll 线程驱动，主线程不直接 poll 物理网卡
 - 包分类、非TCP 转发、MAC 暂存均在 poll 线程上下文的 netio 适配层中完成（hot path），减少线程间通信
-- WAN 出口统一经过 rate_ctl（非TCP LAN→WAN 从 LAN poll 线程入队，TCP 从 WAN poll 线程入队），由主线程 drain 出队
+- WAN 出口统一经过内核 HTB+FQ qdisc 速率控制（非TCP LAN→WAN 通过 AF_PACKET raw socket 进入 qdisc，TCP 从 WAN netdev TX 路径进入 qdisc），由内核调度出队
 - WAN→LAN 方向所有流量均不经过速率控制
 - LAN→WAN 方向所有流量均经过速率控制
 
@@ -163,10 +170,10 @@
 ```
  +----------------------------------------------------+
  |  Host Userspace Layer                              |
- |  - netmap/rawsock 包 I/O                           |
+ |  - netmap/rawsock/fd 包 I/O                        |
  |  - TCP/非TCP 包分类                                |
- |  - 非TCP L2 直接转发                               |
- |  - WAN Rate Control (Token Bucket + RED)           |
+ |  - 非TCP L2 直接转发（AF_PACKET raw socket）       |
+ |  - IP→MAC 映射表 (ipmac)                           |
  |  - 配置加载、统计收集、日志输出                    |
  +----------------------------------------------------+
  |  LKL Embedded Layer (linked as liblkl.a)           |
@@ -203,13 +210,13 @@
 | gw1/gw2 角色判定 | 自动检测，无静态角色配置 | 同一二进制，SYN 到达 LAN→gw1 角色，SYN 到达 WAN→gw2 角色；成对部署时自然分离 |
 | 全端口 TCP 拦截 | LKL 内核 TCP 监听查找增加通配端口支持（`INADDR_ANY:0` + `IP_TRANSPARENT`） | 无需端口重写；tcp_hook 仅设 pkt_type；accept 直接获得原始端口；零帧数据修改 |
 | SCPS-TP Option 20 | 现有文件 patch + `#ifdef CONFIG_TCP_SCPS_TP` 条件编译 | 分散在少数现有文件中，与其他 TCP option 实现风格一致 |
-| WAN Rate Control | host userspace Token Bucket + RED，位于 WAN NIC TX 前 | 管控全部 WAN 出口流量；速率超限时 RED 概率丢包；支持 TCP 优先调度和最小非TCP带宽保留 |
-| Rate Control 位置 | WAN NIC TX 路径统一入口 | 非 TCP L2 转发和 LKL TCP 出向均经此路径收敛，在 userspace 实现无需修改内核 |
-| 线程模型 | 4 线程：主线程 + LKL 内核 + LAN poll + WAN poll | LKL virtio_net 框架为每个 netdev 创建独立 poll 线程；物理 I/O 全部由 poll 线程驱动，主线程仅负责代理 epoll 和 rate_ctl drain |
-| I/O 集成点 | netio 适配层在 `ops->rx()` / `ops->tx()` 中嵌入分类+转发+速率控制 | hot path 逻辑在 poll 线程上下文中完成，减少跨线程通信；主线程不介入物理 I/O |
-| MAC 地址保留 | MAC Pending Table：SYN 帧暂存 → accept 后查表获取 → TX 时重写 | 保证出向帧携带原始 sMAC/dMAC；表容量 256 条目，超时 5s 清理 |
+| WAN Rate Control | 内核侧 HTB+FQ qdisc，位于 LKL WAN netdev TX 路径 | 管控全部 WAN 出口流量；HTB 分层调度保证 TCP/非TCP 带宽分配；FQ 减少缓冲时延；支持 TCP 优先调度和最小非TCP带宽保留 |
+| Rate Control 位置 | LKL 内核 WAN netdev TX 路径 | 非 TCP 通过 AF_PACKET raw socket 注入 qdisc，TCP 经 LKL netdev TX 进入 qdisc，内核统一调度 |
+| 线程模型 | 4 线程：主线程 + LKL 内核 + LAN poll + WAN poll | LKL virtio_net 框架为每个 netdev 创建独立 poll 线程；物理 I/O 全部由 poll 线程驱动，主线程仅负责代理 epoll |
+| I/O 集成点 | netio 适配层在 `ops->rx()` / `ops->tx()` 中嵌入分类+转发+ipmac 查找 | hot path 逻辑在 poll 线程上下文中完成，减少跨线程通信；主线程不介入物理 I/O；速率控制由内核 qdisc 处理 |
+| MAC 地址保留 | IP-MAC 映射表 (ipmac) + MAC Pending Table | ipmac 维护 IP→MAC+VLAN 持久映射（SYN 帧更新，TX 时查找）；MAC Pending Table 暂存五元组供 accept 时匹配；表容量 256 条目，超时 5s 清理 |
 | VLAN 帧支持 | 802.1Q/802.1ad 透传：入向帧 VLAN 信息存入 session → 出向帧重建 VLAN 头。QinQ (802.1ad 外层 + 802.1Q 内层) 识别最外层 TPID，内层标签随 payload 透传 | TCP 包经 LKL 后 L2 头需重建，非 TCP 帧原样透传保留 VLAN |
-| Session 查找 | 五元组 hash table（4096 bucket）+ 3-entry LRU cache | 每个出向分组的 MAC 重写均需 session lookup（hot path），O(1) 查找保证性能 |
+| Session 查找 | 五元组 hash table（4096 bucket，对称 hash） | 每个出向分组的 MAC 重写均需 session lookup（hot path），O(1) 查找保证性能 |
 | Stale 分组处理 | session 关闭后 TX 路径 lookup 失败的残留分组直接丢弃 | 防止已关闭 session 的滞留分组被错误转发；统计 tx_stale_drop 计数 |
 | 端口过滤 | 可选 `--listen-port` 参数限定代理目标端口，默认全端口 | 全端口模式通过通配端口监听实现；端口过滤模式下非目标端口 TCP 按非TCP 处理 |
 | 启动内核特性检测 | 启动时检查 `CONFIG_TCP_SCPS_TP`、`CONFIG_IP_TRANSPARENT_PROXY`、`CONFIG_LKL_TCP_PROXY` | 缺失关键特性时记录 WARN 并拒绝启动（tcp_hook 依赖）；SCPS-TP 缺失仅 WARN 且 `--scps-tp` 无效 |
@@ -223,20 +230,36 @@
 ```
 tools/lkl/
 ├── ipacc-ng/                  # 新增：透明网关主程序
-│   ├── main.c                 # 入口、初始化、事件循环、信号处理
+│   ├── main.c                 # 入口、初始化、事件循环、信号处理、qdisc 配置
 │   ├── main.h                 # 全局上下文 struct ipacc_ctx，宏定义
 │   ├── netio.c                # netio 适配层（netdev 创建、分类+转发嵌入）
 │   ├── netio.h                # netio 接口定义（ops 结构）
 │   ├── netio_netmap.c         # netmap 物理网卡 I/O 实现
 │   ├── netio_rawsock.c        # raw socket 物理网卡 I/O 实现（fallback）
+│   ├── netio_fd.c             # fd 物理网卡 I/O 实现（测试模式，socketpair）
+│   ├── netio_udp_tunnel.c     # UDP 隧道封装（ETH/IP/UDP 包装 WAN 链路）
+│   ├── netio_udp_tunnel.h     # UDP 隧道接口
 │   ├── classify.c             # L2 包分类器
-│   ├── config.c               # 配置解析
-│   ├── lkl_proxy.c            # TCP 代理核心（三段模型 + IP_TRANSPARENT）
+│   ├── classify.h
+│   ├── proxy.c                # TCP 代理核心（三段模型 + IP_TRANSPARENT）
+│   ├── proxy.h
+│   ├── ipmac.c                # IP→MAC 映射表（256-bucket hash + 8-slot CLOCK cache）
+│   ├── ipmac.h
 │   ├── session.c              # Session 生命周期管理 + MAC Pending Table + hash table
+│   ├── session.h
 │   ├── tcp_hook.c             # L2 netdev hook（LAN+WAN 两侧 TCP 包拦截）
-│   ├── rate_ctl.c             # WAN 出口速率控制（Token Bucket + RED + TCP 优先调度）
+│   ├── tcp_hook.h
+│   ├── config.c               # 配置解析（配置文件 + 命令行）
+│   ├── config.h
 │   ├── stats.c                # 统计收集
-│   └── log.c                  # 分级日志（文件或 stderr）
+│   ├── stats.h
+│   ├── log.c                  # 分级日志（文件或 stderr）
+│   ├── log.h
+│   ├── license.c              # 许可证验证（Zynq FPGA DNA + NIC MAC）
+│   ├── license.h
+│   ├── anti_re.c              # 反逆向工程保护（ptrace/完整性/断点扫描/时序）
+│   ├── anti_re.h
+│   └── ipacc-ng.conf          # 示例配置文件
 ├── include/lkl/linux/
 │   └── tcp_scps_tp.h          # 新增：SCPS-TP Option 20 userspace 常量（setsockopt/getsockopt）
 ```
@@ -253,7 +276,7 @@ tools/lkl/
 
 | 线程 | 创建者 | 职责 |
 |------|-------|------|
-| 主线程 (main) | 进程入口 | 初始化、信号处理、epoll 代理循环 (新连接 + relay + 超时)、rate_ctl drain |
+| 主线程 (main) | 进程入口 | 初始化、信号处理、epoll 代理循环 (新连接 + relay + 超时) |
 | LKL 内核线程 | `lkl_start_kernel()` | 运行 LKL 内核（TCP/IP 协议栈、网络子系统） |
 | LAN poll 线程 | `lkl_netdev_add()` → `virtio_net.c:poll_thread` | poll LAN netio 后端，驱动 LAN netdev 的 RX/TX |
 | WAN poll 线程 | `lkl_netdev_add()` → `virtio_net.c:poll_thread` | poll WAN netio 后端，驱动 WAN netdev 的 RX/TX |
@@ -265,23 +288,28 @@ tools/lkl/
 - `tcp_slow_start_after_idle=0` — 禁用空闲后慢启动复位，满足 FR-4.7
 
 **启动流程概要：**
-1. 解析配置（命令行 + 配置文件）
-2. 注册信号处理器（SIGTERM/SIGINT → 优雅关闭；SIGUSR1 → 统计输出）
-3. 创建 LAN/WAN netio 后端（netmap 或 raw socket），设置混杂模式
-4. 启动 LKL 内核（`lkl_start_kernel(cmdline)`）
-5. 初始化 MAC Pending Table（mutex + 清零），必须在 netdev 创建前完成（poll 线程会在 `ops->rx()` 中访问）
-6. 创建 LAN/WAN virtio netdev（`lkl_netdev_add()`，内部创建 poll 线程）
-7. 在 LAN netdev 和 WAN netdev 上各注册一个 tcp_hook 实例（仅 RX 路径，设置 `pkt_type = PACKET_HOST`）
-8. 创建代理监听 socket：LAN listen fd + WAN listen fd（`IP_TRANSPARENT` + `SO_BINDTODEVICE`，绑定 `INADDR_ANY:0` 通配端口），加入 epoll
-9. UP 各接口（LAN/WAN netdev UP 后 poll 线程开始产生有效事件）
-10. 初始化 rate_ctl（Token Bucket + RED 状态）
-11. 进入主循环：epoll 代理事件循环 + rate_ctl_drain() + 信号检测
+1. 反逆向工程早期初始化（`anti_re_early_init()`）
+2. 解析配置文件（`-f`/`--config-file`）
+3. 初始化日志系统
+4. 注册信号处理器（SIGTERM/SIGINT → 优雅关闭；SIGUSR1 → 统计输出）
+5. 代码完整性校验 + 断点扫描（`anti_integrity_check()` + `anti_bp_scan()`）
+6. 许可证验证（`check_license()`，含时序保护）
+7. 配置验证
+8. 创建 LAN/WAN netio 后端（netmap、raw socket 或 fd），设置混杂模式
+9. 启动 LKL 内核（`lkl_start_kernel(cmdline)`），根据 BDP 自动计算内核内存大小
+10. 初始化 IP-MAC 映射表和 MAC Pending Table，必须在 netdev 创建前完成（poll 线程会在 `ops->rx()` 中访问）
+11. 创建 LAN/WAN virtio netdev（`lkl_netdev_add()`，内部创建 poll 线程）
+12. 在 LAN netdev 和 WAN netdev 上各注册一个 tcp_hook 实例（仅 RX 路径，设置 `pkt_type = PACKET_HOST`）
+13. 创建代理监听 socket：LAN listen fd + WAN listen fd（`IP_TRANSPARENT` + `SO_BINDTODEVICE`，绑定 `INADDR_ANY:0` 通配端口），加入 epoll
+14. UP 各接口（LAN/WAN netdev UP 后 poll 线程开始产生有效事件）
+15. 创建 AF_PACKET raw socket（用于非 TCP LAN→WAN 转发注入内核 qdisc）
+16. 配置内核 HTB+FQ qdisc（三层 HTB 层次 + cls_flower TCP 分类 + FQ 子 qdisc）
+17. 进入主循环：epoll 代理事件循环 + 信号检测
 
 **主循环：**
 ```
 while (ctx->running) {
     lkl_proxy_poll(ctx);          // epoll: accept 新连接 + relay 数据 + 超时扫描
-    rate_ctl_drain(&ctx->rate_ctl, ctx->wan_netio);  // WAN 出口队列出队
     if (ctx->sig.terminate) ipacc_shutdown(ctx);
     if (ctx->sig.stats) { ipacc_stats_dump(ctx); ctx->sig.stats = 0; }
 }
@@ -300,6 +328,10 @@ while (ctx->running) {
 **netio_netmap.c：** netmap generic 模式实现，基于 `netmap_user.h` API。共享内存 ring buffer 实现零拷贝。初始化时设置网卡为混杂模式。若运行时 netmap 内核模块未加载或网卡不支持 netmap，自动回退到 raw socket 模式并记录 WARN（满足 FR-1.3 运行时回退要求）。
 
 **netio_rawsock.c：** raw socket fallback 实现，使用 `AF_PACKET + SOCK_RAW`。优先尝试 TPACKET v3 零拷贝，失败则回退到 `recvfrom/sendto` 模式。
+
+**netio_fd.c：** 测试模式专用（`LKL_HOST_CONFIG_IPACC_TEST_MODE`），将任意文件描述符（如 socketpair 端点）包装为 netio 后端。使用合成 MAC 地址 `02:00:00:00:00:00`。
+
+**netio_udp_tunnel.c：** 可选的 ETH/IP/UDP 隧道封装层，透明包装 WAN netio。TX 方向添加 42 字节外层头（ETH 14 + IP 20 + UDP 8），RX 方向验证并剥离外层头。通过 `ipacc_udp_tunnel_wrap()` 包装现有 netio，对上层透明。
 
 **对外接口：** `ipacc_netio_create()`, `ipacc_netio_destroy()`, `ipacc_netio_rx()`, `ipacc_netio_tx()`, `ipacc_netdev_create()` (适配层，创建 LKL netdev 并注册 netio ops)
 
@@ -329,27 +361,32 @@ Hook 在 `__netif_receive_skb_core()` 中插入调用点，实现于内核 patch
 
 **对外接口：** `tcp_hook_register()`, `tcp_hook_unregister()`
 
-#### 3.2.5b WAN 速率控制模块 (rate_ctl.c)
+#### 3.2.5b WAN 速率控制（内核侧 HTB+FQ qdisc）
 
-**职责：** 在 WAN NIC TX 路径上实现全部出口流量的速率控制。基于 Token Bucket（令牌桶）进行速率整形，当令牌不足导致队列积压超过 RED 最小阈值时，按 RED 算法概率丢弃分组。支持 TCP 优先调度和最小非TCP带宽保留。
+**职责：** 在 LKL 内核 WAN netdev TX 路径上实现全部出口流量的速率控制。基于 HTB（Hierarchical Token Bucket）分层调度保证 TCP/非TCP 带宽分配，FQ（Fair Queueing）减少缓冲时延。
 
-**位置：** host userspace，WAN NIC TX 统一入口。非 TCP L2 转发和 LKL TCP 出向均经过此模块。
+**位置：** LKL 内核侧，WAN netdev TX 路径。通过 `tc` netlink 接口在 `ipacc_init()` 中配置。
 
 **核心机制：**
 
-1. **Token Bucket 速率整形：** 以 WAN 带宽配置值为速率上限，令牌以恒定速率生成。令牌不足时分组入队或触发 RED 丢包。
+1. **三层 HTB 层次结构：**
+   - root qdisc (1:0) — HTB，default class 为 non-TCP 1:20
+   - inner class (1:1) — HTB，rate=100% WAN 带宽，ceil=100%
+   - TCP leaf class (1:10) — HTB，rate=(100-N)% WAN 带宽，prio=1，挂载 FQ 子 qdisc
+   - non-TCP leaf class (1:20) — HTB，rate=N% WAN 带宽，prio=2，挂载 FQ 子 qdisc
+   - N 默认为 10（`max_non_tcp_pct` 配置项）
 
-2. **RED 丢包：** 队列长度超过阈值时概率丢包，概率随队列长度线性增长，避免全局同步。
+2. **TCP 流量分类：** 使用 `cls_flower` 过滤器匹配 IP 协议号 6（TCP），将 TCP 流量导向 TCP class 1:10。未匹配的流量进入 default non-TCP class 1:20。
 
-3. **TCP 优先调度：** 可配置开关（`--tcp-priority`），启用后 TCP 分组优先于非 TCP 出队。
+3. **FQ 子 qdisc：** 每个 HTB leaf class 挂载一个 FQ qdisc，实现包级别的公平排队，减少头端阻塞。
 
-4. **最小非TCP带宽保留：** TCP 优先开关使能时生效（`--min-non-tcp-ratio`，默认 10%，范围 0–100），保证非 TCP 流量最低带宽占比。
+4. **突发控制：** HTB burst 参数由 `pacing_burst` 配置项控制（默认 128KB），匹配 TCP 窗口突发量。
 
-**并发模型：** rate_ctl 被 3 个线程并发访问：LAN poll 线程（非TCP 入队）、WAN poll 线程（TCP 入队 + fast path 直接发送）、主线程（drain 出队）。使用 mutex（`lkl_mutex`）保护内部状态。全局锁序见 §5.1（session_registry → rate_ctl → tx_lock），本模块仅参与 rate_ctl 和 tx_lock 两层。
+**非 TCP 流量注入：** LAN→WAN 方向的非 TCP 流量通过 LKL 内的 AF_PACKET raw socket 发送，自动经过 WAN 接口上的 HTB qdisc 调度。无需 userspace 入队/出队操作。
 
-**对外接口：** `rate_ctl_init()`, `rate_ctl_enqueue()`, `rate_ctl_drain()`, `rate_ctl_update()`
+**对外接口：** `qdisc_setup(ctx)` — 在 `ipacc_init()` 中调用，通过 LKL netlink 接口配置 qdisc 层次结构。
 
-#### 3.2.6 LKL 代理模块 (lkl_proxy.c) — 核心模块
+#### 3.2.6 LKL 代理模块 (proxy.c) — 核心模块
 
 **职责：** 实现三段 TCP 代理模型。所有 socket 使用 `IP_TRANSPARENT` 绑定/连接原始 host IP。
 
@@ -423,20 +460,20 @@ Hook 在 `__netif_receive_skb_core()` 中插入调用点，实现于内核 patch
 | 双向数据缓冲 | 对端不可写时暂存 |
 
 **缓冲区常量：**
-- `SESS_BUF_MIN = 64KB`（下限）
-- `SESS_BUF_MAX = 32MB`（上限，可随性能目标调升）
+- `SESS_BUF_MIN = 256KB`（下限）
+- `SESS_BUF_MAX = 256MB`（上限）
 - 缓冲区大小 = `clamp(2 × BDP, SESS_BUF_MIN, SESS_BUF_MAX)`
 - `BDP_BYTES(bw_bps, rtt_ms) = (bw_bps × rtt_ms) / 8000`
 
 ### 4.3 Session 注册表
 
-`struct session_registry` — 管理所有活跃 session。维护链表 + 五元组 hash table（4096 bucket，对称 hash）+ 3-entry LRU cache。跟踪 active/total/failed 计数和最大容量限制。操作需加互斥锁。
+`struct session_registry` — 管理所有活跃 session。维护链表 + 五元组 hash table（4096 bucket，对称 hash）。跟踪 active/total/failed 计数和最大容量限制。操作需加互斥锁。
 
-**Session Hash Table：** 使用对称 hash `(src_ip ^ dst_ip ^ src_port ^ dst_port) % 4096`，确保正向和反向分组的 MAC 重写均能查找到同一 session。LRU cache 加速热点流查找，每个出向分组（MAC 头重写）均需通过此表定位 session。
+**Session Hash Table：** 使用对称 hash `(src_ip ^ dst_ip ^ src_port ^ dst_port) % 4096`，确保正向和反向分组的 MAC 重写均能查找到同一 session。每个出向分组（MAC 头重写）均需通过此表定位 session。
 
 ### 4.4 MAC Pending Table
 
-`struct mac_pending_table` — 在 netio 适配层 `ops->rx()` 中，TCP SYN 帧到达时暂存五元组和原始 MAC/VLAN 信息。Session 创建（accept 完成）后通过五元组查找获取 MAC，存入 session 结构。条目在 session 创建后移除，或超时（5s）后自动清理。
+`struct mac_pending_table` — 在 netio 适配层 `ops->rx()` 中，TCP SYN 帧到达时暂存五元组信息。Session 创建（accept 完成）后通过五元组查找匹配，确认原始连接信息。MAC/VLAN 信息已从 MAC Pending Table 分离，由独立的 IP-MAC 映射表 (ipmac) 维护。条目超时（5s）后自动清理。
 
 | 参数 | 值 | 说明 |
 |------|-----|------|
@@ -449,23 +486,29 @@ Hook 在 `__netif_receive_skb_core()` 中插入调用点，实现于内核 patch
 
 被 LAN/WAN poll 线程（`ops->rx()` 路径）和主线程（accept 路径）并发访问，需 mutex 保护。
 
-### 4.5 速率控制
+### 4.5 IP-MAC 映射表 (ipmac)
 
-`struct rate_ctl` — WAN 出口速率控制状态。关键字段：
+`struct ipmac_table` — 维护 IP 地址到 MAC 地址 + VLAN 信息的持久映射。在 netio 适配层 `ops->rx()` 中，TCP SYN 帧到达时通过 `ipmac_update()` 更新源和目的 IP 的映射。出向发送时通过 `ipmac_lookup()` 查找 IP 对应的 MAC 地址，用于重写以太网帧头。
 
-| 字段 | 说明 |
-|------|------|
-| tb | Token Bucket 状态：令牌数、填充速率、burst（burst_factor × rate, 默认 burst_factor=2）|
-| red | RED 状态：min_th/max_th（字节阈值，由 WAN 带宽百分比换算）、max_p（默认 10%）、avg_qlen（EWMA，w_q 默认 0.002）|
-| out_q | 环形输出等待队列（TCP/非TCP 统一入队，出队时按优先级调度）|
-| tcp_priority | TCP 优先发送开关（0/1）|
-| min_non_tcp_ratio | 最小非TCP带宽占比（默认 0.10 = 10%）|
-| lock | mutex 并发保护（LAN poll / WAN poll / 主线程 3 线程并发访问）|
-| stats | 速率控制统计：总发出字节/包数、TCP 字节/包数、丢包数、队列峰值 |
+| 参数 | 值 | 说明 |
+|------|-----|------|
+| IPMAC_HASH_BUCKETS | 256 | hash 桶数 |
+| IPMAC_CACHE_SIZE | 8 | CLOCK 替换算法 cache 槽位数 |
 
-`struct token_bucket` — 令牌桶，字段：`tokens`（当前令牌数）、`rate`（填充速率，= WAN 带宽 bps / 8）、`burst`（最大突发容量）、`last_update`（上次更新时间）。
+**无锁设计：** 条目只增不删，仅原地更新。使用 `__sync_synchronize()` 全内存屏障保证弱序 CPU（ARM）安全。`ipmac_update()` 和 `ipmac_lookup()` 均无需加锁。
 
-`struct red_state` — RED 算法状态，字段：`min_th`/`max_th`（字节阈值，由 WAN 带宽百分比 × BDP 换算）、`max_p`（最大丢包概率）、`avg_qlen`（EWMA 平均队列长度）。
+**CLOCK cache：** 8 槽位 CLOCK 替换算法，8 次整数比较即可快速命中热点 IP。cache 未命中时回退到 hash 桶链表遍历。
+
+存储 VLAN 信息（tpid, tci）用于正确的 L2 头重建。
+
+### 4.6 速率控制（内核 qdisc 配置）
+
+WAN 出口速率控制由内核侧 HTB+FQ qdisc 实现（详见 §3.2.5b）。userspace 通过配置参数控制 qdisc 行为：
+
+| 参数 | 默认值 | 说明 |
+|------|--------|------|
+| pacing_burst | 131072 (128KB) | HTB 突发容量（字节）|
+| max_non_tcp_pct | 10 | 非 TCP 最小带宽保证百分比 |
 
 ---
 
@@ -477,7 +520,7 @@ ipacc-ng 运行在 4 个线程中，通过 LKL virtio netdev 和共享数据结�
 
 | 线程 | 职责 | 关键操作 |
 |------|------|---------|
-| 主线程 (main) | epoll 代理循环 + rate_ctl drain + 信号处理 | `lkl_proxy_poll()`: accept 新连接、双向 relay、超时扫描；`rate_ctl_drain()`: WAN 队列出队写出 |
+| 主线程 (main) | epoll 代理循环 + 信号处理 | `lkl_proxy_poll()`: accept 新连接、双向 relay、超时扫描 |
 | LKL 内核线程 | TCP/IP 协议栈（BBR、SACK、SCPS-TP 等）| 处理 TCP 状态机、拥塞控制、数据分段/重组 |
 | LAN poll 线程 | LAN NIC 物理 I/O + 包分类 + 非TCP 转发 | `netio ops->rx()`: classify → MAC store (SYN) / L2 forward (非TCP)；`ops->tx()`: MAC 重写 → 直接发出 |
 | WAN poll 线程 | WAN NIC 物理 I/O + 包分类 + 非TCP 转发 | `netio ops->rx()`: classify → MAC store (SYN) / L2 forward to LAN (非TCP，不经 rate_ctl)；`ops->tx()`: session lookup → MAC 重写 → rate_ctl_enqueue / stale drop |
@@ -486,9 +529,9 @@ ipacc-ng 运行在 4 个线程中，通过 LKL virtio netdev 和共享数据结�
 - LKL virtio_net 内部队列：poll 线程 ↔ LKL 内核线程（RX/TX 数据传递）
 - MAC Pending Table（mutex 保护）：poll 线程写入（SYN 帧）→ 主线程读取（accept 后）
 - Session Registry（mutex 保护）：主线程创建/销毁 → poll 线程 lookup（TX MAC 重写）
-- Rate Control（mutex 保护）：LAN poll 入队非TCP、WAN poll 入队 TCP / fast path 直接发送、主线程 drain 出队
+- 内核 qdisc（内核锁保护）：LAN poll 通过 AF_PACKET raw socket 注入非 TCP、WAN poll 通过 LKL netdev TX 注入 TCP，内核统一调度
 
-**锁序：** session_registry lock（外层）→ rate_ctl lock → netio tx_lock（内层）。注意：rate_ctl lock 与 netio tx_lock 从不被同一线程同时持有——fast path 在获取 tx_lock 前先释放 rate_ctl lock。校验：所有并发路径中不存在 rate_ctl → session_registry 的加锁顺序，不会死锁。
+**锁序：** session_registry lock（外层）→ netio tx_lock（内层）。内核 qdisc 由内核自身锁保护，与 userspace 锁无嵌套关系。
 
 ### 5.2 WAN Socket 优化策略
 
@@ -513,11 +556,13 @@ socket A 读 → socket B 写。B 不可写时数据暂存 session 缓冲区，B
 
 ### 5.4 WAN 出口速率控制
 
-WAN 出口所有流量经 Token Bucket 速率整形，速率上限为配置的 WAN 带宽。令牌不足时分组入队，队列长度超过 RED 阈值时以概率丢包（避免全局同步）。可配置 TCP 优先调度：启用后 TCP 分组优先出队，同时保证非 TCP 流量不低于配置的最小带宽占比。
+WAN 出口所有流量经内核侧 HTB+FQ qdisc 速率控制。HTB 分层调度保证 TCP 和非 TCP 流量的带宽分配，FQ 子 qdisc 减少头端阻塞和缓冲时延。
 
-**Fast path（低时延直接发送）：** `rate_ctl_enqueue()` 检查令牌桶，若令牌充足且队列为空，由调用线程（LAN/WAN poll 线程）直接持有 tx_lock 写出到 WAN NIC 后返回，不经主线程 drain。令牌不足时分组入队，由主线程 `rate_ctl_drain()` 定期出队。此设计确保低负载时转发时延最小化，高负载时由主线程统一调度出队，避免 poll 线程被 drain 阻塞。
+**TCP 优先调度：** HTB 优先级机制天然实现——TCP class (prio=1) 优先于 non-TCP class (prio=2)。当 TCP 流量不足时，non-TCP 可借用剩余带宽（ceil=100%）。
 
-RED 阈值以 WAN 带宽百分比为单位，运行时结合 RTT 换算为字节阈值。具体算法和参数换算属于详细设计阶段。
+**非 TCP 流量注入：** LAN→WAN 方向的非 TCP 流量通过 LKL 内的 AF_PACKET raw socket 发送，自动经过 WAN 接口上的 HTB qdisc 调度。无需 userspace 入队/出队操作，消除了 userspace 速率控制的线程间通信开销。
+
+**突发控制：** HTB burst 参数（默认 128KB）控制允许的最大突发量，匹配 TCP 窗口突发行为。
 
 ### 5.5 优雅关闭
 
@@ -602,46 +647,51 @@ Session 关闭后，LKL TX queue 或 rate_ctl 队列中可能残留该 session �
 
 ### 7.1 配置项
 
-**必选参数：** LAN 接口名（`--lan`）、WAN 接口名（`--wan`）、WAN RTT（ms）（`--wan-rtt`，范围 1–10000）、WAN 带宽（Mbps）（`--wan-bandwidth`，范围 1–100000）
+配置通过配置文件（`-f`/`--config-file`）加载，key=value 格式。测试模式下额外支持 `--test-mode` 和 `--wan-fd` 命令行参数。
 
-**可选参数（含默认值）：**
+**必选配置项：**
 
-| 参数 | 默认值 | 说明 |
-|------|--------|------|
-| `--max-sessions` | 4096 | 最大并发 session 数（范围 1–65536）|
-| `--sess-buf-max` | 32 (MB) | 每 session 最大 socket 缓冲区（范围 0.064–1024）。0=自动取 min(32MB, 2×BDP) |
-| `--cc-algo` | bbr | 拥塞控制算法（bbr / cubic）|
-| `--connect-timeout` | 30000 (ms) | 连接建立超时 |
-| `--keepalive-time` | 60 (s) | TCP keepalive 空闲时间 |
-| `--keepalive-intvl` | 10 (s) | keepalive 探测间隔 |
-| `--keepalive-cnt` | 3 | keepalive 探测次数 |
-| `--wan-mtu` | 0（自动探测） | WAN 路径 MTU |
-| `--io-mode` | netmap | 接入方式（netmap / rawsock）|
-| `--lkl-memory` | 64 (MB) | LKL 内核内存大小（范围 16–4096）|
-| `--log-file` | stderr | 日志输出文件 |
-| `--log-level` | info | 日志级别（debug / info / warn / error）|
-| `--scps-tp` | on | SCPS-TP Option 20 开关（on / off）|
-| `--test-mode` | off | 测试模式开关 |
-| `--listen-port` | 0（全端口）| 限定代理目标端口，0=全端口（范围 1–65535）|
-| `--red-min-th` | 50 (%) | RED 最小阈值（WAN 带宽百分比，范围 1–99）|
-| `--red-max-th` | 90 (%) | RED 最大阈值（WAN 带宽百分比，范围 2–100）|
-| `--red-max-p` | 10 (%) | RED 最大丢包概率（范围 1–100）|
-| `--red-w-q` | 0.002 | RED EWMA 权重（范围 0.001–0.01）|
-| `--burst-factor` | 2 | Token Bucket 突发因子（范围 1–10）|
-| `--tcp-priority` | off | TCP 优先发送开关 |
-| `--min-non-tcp-ratio` | 10 (%) | 最小非TCP带宽占比（范围 0–100）|
+| 配置项 | 说明 |
+|--------|------|
+| `lan` | LAN 接口名 |
+| `wan` | WAN 接口名 |
+| `wan_bandwidth` | WAN 带宽（Mbps，支持小数）|
+| `wan_rtt` | WAN RTT（ms）|
+
+**可选配置项（含默认值）：**
+
+| 配置项 | 默认值 | 说明 |
+|--------|--------|------|
+| `max_tcp_connections` | 128 | 最大并发 TCP 连接数（内部×2 得 max_sessions）|
+| `cc_algo` | bbr | 拥塞控制算法（bbr / cubic）|
+| `connect_timeout` | 30000 (ms) | 连接建立超时 |
+| `keepalive_timeout` | 120000 (ms) | TCP keepalive 超时 |
+| `wan_mtu` | 1500 | WAN MTU |
+| `scps_tp` | 1 | SCPS-TP Option 20 开关（0/1）|
+| `io_mode` | netmap | 接入方式（netmap / rawsock）|
+| `memory` | 0（自动计算） | LKL 内核内存大小（MB），0=根据 BDP 和 max_sessions 自动计算 |
+| `pacing_burst` | 131072 (128KB) | HTB 突发容量（字节）|
+| `max_non_tcp_pct` | 10 | 非 TCP 最小带宽保证百分比 |
+| `log_level` | info | 日志级别（debug / info / warn / err）|
+| `log_file` | （空=stderr）| 日志输出文件路径 |
+| `udp_tunnel` | false | UDP 隧道封装开关 |
+| `tunnel_src_mac` | — | 隧道源 MAC |
+| `tunnel_dst_mac` | — | 隧道目的 MAC |
+| `tunnel_src_ip` | — | 隧道源 IP |
+| `tunnel_dst_ip` | — | 隧道目的 IP |
+| `tunnel_src_port` | — | 隧道源端口 |
+| `tunnel_dst_port` | — | 隧道目的端口 |
 
 ### 7.2 配置加载
 
-命令行参数 + 配置文件（key=value）。命令行参数覆盖配置文件中的同项设置。运行时统计信息通过 SIGUSR1 信号触发输出。
+配置文件（key=value 格式）通过 `-f`/`--config-file` 参数指定。运行时统计信息通过 SIGUSR1 信号触发输出。
 
 **配置验证规则（启动时检查，失败则拒绝启动并输出明确错误信息）：**
-- 必选参数缺失 → 拒绝
-- `--wan-bandwidth <= 0`、`--wan-rtt <= 0` → 拒绝
-- `--max-sessions <= 0`、`--lkl-memory <= 0`、`--sess-buf-max < 0` 或（非 0 且 < 0.064）→ 拒绝
-- `--red-min-th >= --red-max-th` → 拒绝
-- 无效 `--cc-algo` → 拒绝
-- 无效 `--io-mode` → 拒绝
+- 必选配置项缺失 → 拒绝
+- `wan_bandwidth <= 0`、`wan_rtt <= 0` → 拒绝
+- `max_tcp_connections <= 0`、`memory < 0` → 拒绝
+- 无效 `cc_algo` → 拒绝
+- 无效 `io_mode` → 拒绝
 
 ### 7.3 构建集成
 
@@ -741,7 +791,7 @@ WAN 1Gbps 基线，各 RTT 和丢包率条件下的吞吐目标：
 | 1200ms | 146 MB | 293 MB | ~213 Mbps |
 | 1600ms | 195 MB | 391 MB | ~160 Mbps |
 
-默认 `SESS_BUF_MAX = 32MB`，适用于 WAN ≤ 100Mbps 且 RTT ≤ 500ms 的典型部署场景。部署更高带宽×时延场景时，须通过启动参数 `--sess-buf-max`（预留）增大 SESS_BUF_MAX 并同步调低 `--max-sessions` 以控制总内存预算。
+`SESS_BUF_MAX = 256MB`，适用于大多数部署场景。可通过调整 `max_tcp_connections` 控制总内存预算。
 
 内存预算参考：每 session 缓冲区 = `2 × clamp(2×BDP, 64KB, SESS_BUF_MAX)`（双向各 2×BDP）。100Mbps×500ms RTT 场景约 25MB/session。4096 session 满载 × 25MB ≈ 100GB，因此 **实际部署须根据可用内存合理配置 `--max-sessions`**，不可盲目使用默认值。
 
@@ -766,7 +816,7 @@ WAN 1Gbps 基线，各 RTT 和丢包率条件下的吞吐目标：
 | FR-2 (L2 透明转发) | §3.2.4 L2 转发 — 非 TCP 在 netio 适配层直接转发 |
 | FR-3 (三段 TCP 代理) | §2.2/3.2.6 — IP_TRANSPARENT 全透明三段模型 |
 | FR-4.1–4.10 (WAN TCP 优化) | §5.2 — BBR/SACK/PMTU/keepalive 等 |
-| FR-4.11–4.16 (WAN 速率控制) | §3.2.5b rate_ctl + §4.5 + §5.4 — Token Bucket + RED + TCP 优先调度 + 最小非TCP带宽 |
+| FR-4.11–4.16 (WAN 速率控制) | §3.2.5b + §4.6 + §5.4 — 内核 HTB+FQ qdisc + TCP 优先调度 + 最小非TCP带宽 |
 | FR-5 (SCPS-TP Option 20) | §6.1–6.3 — 现有文件 patch 实现，`#ifdef CONFIG_TCP_SCPS_TP` |
 | FR-6 (连接管理) | §4.2/4.3/4.4/5.3 — session 注册表 + hash table + MAC pending table + 超时 + 背压 |
 | FR-7.1–7.3 (配置) | §7 — 配置项 + 默认值 + 验证规则 |
@@ -792,12 +842,12 @@ WAN 1Gbps 基线，各 RTT 和丢包率条件下的吞吐目标：
 | Q3 | netmap 在 host userspace，不集成进 LKL | 已决 | §2.3，由 LKL poll 线程通过 netio 适配层驱动 |
 | Q4 | gw→gw 原始连接信息传递 | 已决：无需额外传递 | TCP2 自身 IP 头即为 host1→host2，gw2 从 accept socket 直接获取；见 §2.2 |
 | Q5 | 网关透明性 | 已决：IP 全透明 | 不使用虚拟 IP，所有链路使用原始 host IP + IP_TRANSPARENT；见 §2.2 |
-| Q6 | RED 带宽百分比→字节阈值换算需参考 RTT | 已决：由配置的 WAN RTT 参与计算 | `min_th/max_th = BDP × pct / 100`，见 §4.5/§5.4 |
-| Q7 | 速率控制对非TCP流量的 RED 丢包是否区分流量类型 | 已决：统一判定 | RED 判定不区分类型，TCP 优先仅体现在调度出队顺序 |
+| Q6 | 速率控制阈值换算需参考 RTT | 已决：内核 qdisc burst 参数由 pacing_burst 配置控制 | burst 默认 128KB，见 §3.2.5b/§5.4 |
+| Q7 | 速率控制对非TCP流量的丢包是否区分流量类型 | 已决：HTB 分层调度 | TCP 和非 TCP 分属不同 HTB class，各自独立调度，TCP class 优先级更高 |
 | Q8 | VLAN 帧支持 (802.1Q/802.1ad) | 已决：透传 | 入向解析 VLAN TPID/TCI 存入 session，出向重建 VLAN 头；非 TCP 原样透传；见 §2.5/§5.6 |
 | Q9 | 端口过滤模式 | 已决：可选 `--listen-port` | 默认 0=全端口通配监听；指定端口时仅代理目标端口 TCP，其余 TCP 按非TCP 转发；见 §7.1 |
 | Q10 | 四线程并发模型 | 已决 | 主线程 + LKL 内核 + LAN poll + WAN poll，mutex 保护的共享结构；见 §5.1 |
-| Q11 | 性能目标 SESS_BUF_MAX 取值 | 已决 | 默认 `SESS_BUF_MAX = 32MB`（满足 ≤100Mbps WAN / ≤500ms RTT）；高带宽×高时延部署通过 `--sess-buf-max` 参数增大，同步调低 `--max-sessions` 控制内存预算。具体值由 §10.1 公式 `所需 SESS_BUF_MAX = 2 × WAN带宽 × RTT / 8` 推导 |
+| Q11 | 性能目标 SESS_BUF_MAX 取值 | 已决 | `SESS_BUF_MAX = 256MB`，覆盖绝大多数高带宽×高时延场景。通过 `max_tcp_connections` 控制总内存预算 |
 
 ---
 
