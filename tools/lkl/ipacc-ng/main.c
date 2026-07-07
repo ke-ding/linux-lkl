@@ -920,7 +920,7 @@ int main(int argc, char **argv)
 
 	/* 7. Verify license (exits on failure) */
 	anti_timing_start();
-	//check_license();
+	check_license();
 	anti_timing_end(500000); /* 500 ms — single-step would take far longer */
 
 	/* 8. Validate configuration */
