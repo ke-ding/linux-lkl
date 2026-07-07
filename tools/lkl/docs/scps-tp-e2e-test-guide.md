@@ -213,7 +213,7 @@ cd tools/lkl/tests
 | `test_integration.py` | TC-E2E-001~005: 单流双向传输、高时延吞吐、32 流并发、混合流量、Session 生命周期 | FR-3.1~3.4, FR-6.5, NFR-1.1 |
 | `test_proxy.py` | 三段 TCP 代理模型（TCP1/TCP2/TCP3 独立、ISN 无关、地址保留） | FR-3.1~3.4 |
 | `test_forward.py` | L2 转发：ICMP/UDP 穿透、ARP 穿越、MAC 地址保留、网关无 IP | FR-2.1~2.5 |
-| `test_rate_ctl.py` | Token Bucket 限速、RED 丢包、TCP 优先调度、非 TCP 最小带宽 | FR-4.11~4.16 |
+| `test_qdisc.py` | 内核 HTB+FQ qdisc 限速、qdisc 丢包、TCP 优先调度、非 TCP 最小带宽 | FR-4.11~4.16 |
 | `test_scps.py` | SCPS-TP Option 20 协商、LAN 侧禁用、降级协商、编译开关 | FR-5.1~5.3 |
 | `test_signal.py` | SIGTERM/SIGINT 优雅关闭、SIGUSR1 统计输出 | FR-9.1~9.2 |
 | `test_config.py` | CLI 参数解析、默认值、边界值/无效值校验、配置文件加载 | FR-7.1~7.4 |
@@ -236,7 +236,7 @@ cd tools/lkl/tests
 
 | 配置 | WAN 100Mbps, RTT 800ms |
 |------|------------------------|
-| BDP 分析 | BDP = 100Mbps × 0.8s = 10MB；socket buffer 2×BDP = 20MB < SESS_BUF_MAX(32MB)，buffer 不构成瓶颈 |
+| BDP 分析 | BDP = 100Mbps × 0.8s = 10MB；socket buffer 2×BDP = 20MB < SESS_BUF_MAX(256MB)，buffer 不构成瓶颈 |
 | 步骤 | 1. host1→host2 iperf3 传输 100MB<br>2. host2→host1 反向 100MB (`--reverse`)<br>3. 双向同时传输 (`--bidir`) |
 | 验收标准 | 数据完整（iperf3 无错误，md5 校验一致）；吞吐 >= 85Mbps (>= 85% 线速，参考 acceptance-tests.md NFR-1.1)；BBR + SACK 生效 |
 
@@ -244,7 +244,7 @@ cd tools/lkl/tests
 
 | 配置 | WAN 100Mbps, RTT = 400ms / 800ms / 1500ms |
 |------|--------------------------------------------|
-| BDP 分析 | 400ms: BDP=5MB, 800ms: BDP=10MB, 1500ms: BDP=18.75MB。1500ms 下 socket buffer 2×BDP=37.5MB 略超 SESS_BUF_MAX(32MB)，实际可用 buffer=32MB，理论最大吞吐=32MB/1.5s≈170Mbps>100Mbps 线速，不构成瓶颈 |
+| BDP 分析 | 400ms: BDP=5MB, 800ms: BDP=10MB, 1500ms: BDP=18.75MB。1500ms 下 socket buffer 2×BDP=37.5MB 略超 SESS_BUF_MAX(256MB)，实际可用 buffer=256MB，理论最大吞吐=256MB/1.5s≈1365Mbps>100Mbps 线速，不构成瓶颈 |
 | 步骤 | 每种 RTT 配置下传输 50MB |
 | 验收标准 | 吞吐维持 > 85Mbps；RTT 增大不应导致吞吐崩溃；对比无代理直连的吞吐提升比例 |
 
@@ -261,7 +261,7 @@ cd tools/lkl/tests
 | 配置 | WAN 100Mbps, RTT 500ms |
 |------|------------------------|
 | 步骤 | TCP 数据 + UDP 流 (iperf3 -u) + ICMP ping 同时传输 |
-| 验收标准 | TCP 数据完整；UDP 到达（可能被 RED 丢弃部分）；ICMP 正常穿越（ping 有回复）；TCP 和 非 TCP 均不被对方阻塞 |
+| 验收标准 | TCP 数据完整；UDP 到达（可能被 qdisc 丢弃部分）；ICMP 正常穿越（ping 有回复）；TCP 和 非 TCP 均不被对方阻塞 |
 | 对应 | FR-2.3（非 TCP L2 转发）, FR-4.14（全流量速率控制）, NFR-3.2（非目标流量正常转发） |
 
 ### TC-E2E-005: Session 生命周期 (P0)
@@ -341,13 +341,13 @@ ip netns exec server_ns ip link set e2e-veth1-peer up
 # 4. 启动 gw1 + gw2
 #    注：完整手动测试需要通过 python 脚本创建 socketpair 并用 --wan-fd 传递 fd
 #    以下为简化方式（使用 --test-mode 自带默认 LAN 行为，适用于基本连通性测试）：
-#    实际使用时需要指定 --lan 参数连接 veth：
-#      ./ipacc-ng --test-mode --lan e2e-veth0 --wan-bandwidth $WAN_BW --wan-rtt $WAN_RTT ...
-./ipacc-ng --test-mode --wan-bandwidth $WAN_BW --wan-rtt $WAN_RTT \
+#    实际使用时需要指定配置文件连接 veth：
+#      ./ipacc-ng --test-mode -f ipacc-ng.conf (lan=e2e-veth0, wan_bandwidth=$WAN_BW, wan_rtt=$WAN_RTT) ...
+./ipacc-ng --test-mode -f ipacc-ng.conf \
     --log-file /tmp/gw1.log --log-level debug &
 GW1_PID=$!
 
-./ipacc-ng --test-mode --wan-bandwidth $WAN_BW --wan-rtt $WAN_RTT \
+./ipacc-ng --test-mode -f ipacc-ng.conf \
     --log-file /tmp/gw2.log --log-level debug &
 GW2_PID=$!
 
@@ -407,7 +407,7 @@ cd tools/lkl/tests
 
 # 运行全部 E2E 测试（详细输出）
 python3 -m pytest -v --tb=short --color=yes test_integration.py test_proxy.py \
-    test_forward.py test_rate_ctl.py test_scps.py test_signal.py test_config.py
+    test_forward.py test_qdisc.py test_scps.py test_signal.py test_config.py
 
 # 运行特定测试文件
 python3 -m pytest -v --tb=short test_integration.py
@@ -514,7 +514,7 @@ E2E_WAN_BW=100 E2E_WAN_RTT=500 E2E_WAN_JITTER=10 ./run_tests.sh --e2e
 | P2 用例通过率 | >= 95% |
 | 无崩溃 / 数据损坏 | 必须 |
 | 24h 长稳无内存泄漏、fd 泄漏、崩溃 | 必须（L5 压力测试） |
-| 关键模块覆盖率 | lkl_proxy.c > 80%, rate_ctl.c > 75%, session.c > 80% |
+| 关键模块覆盖率 | proxy.c > 80%, session.c > 80% |
 
 > **覆盖率采集说明**: LKL 是嵌入式内核 library，标准 userspace gcov 无法直接使用。test-strategy-plan §10.2 提供了备选方案（提取纯逻辑函数独立桩测试、内核 `CONFIG_GCOV_KERNEL` 等）。当前覆盖率目标为设计目标，实际采集方案待工具链就绪后实施。
 
@@ -565,10 +565,10 @@ E2E_WAN_BW=100 E2E_WAN_RTT=500 E2E_WAN_JITTER=10 ./run_tests.sh --e2e
 | `test_integration.py` | @FR-3.1 三段独立 TCP, @FR-3.3 数据中继与地址保留, @FR-3.4 每流独立, @FR-6.5 Session 生命周期, @NFR-1.1 吞吐量基准, @NFR-1.3 事件延迟 |
 | `test_proxy.py` | @FR-3.1 三段 TCP, @FR-3.2 独立 seq/窗口, @FR-3.3 双向中继, @FR-3.4 每流独立, @FR-6.6 双向独立缓冲 |
 | `test_forward.py` | @FR-2.1 L2 转发, @FR-2.2 网关无 IP, @FR-2.3 非 TCP L2 转发, @FR-2.4 ARP 穿越, @FR-2.5 MAC 保留, @NFR-3.1 非目标端口, @NFR-3.2 非目标流量 |
-| `test_rate_ctl.py` | @FR-4.11 速率控制, @FR-4.12 RED 丢包, @FR-4.13 RED 参数, @FR-4.14 全流量, @FR-4.15 TCP 优先, @FR-4.16 最小非 TCP 带宽 |
+| `test_qdisc.py` | @FR-4.11 速率控制, @FR-4.12 qdisc 丢包, @FR-4.13 qdisc 参数, @FR-4.14 全流量, @FR-4.15 TCP 优先, @FR-4.16 最小非 TCP 带宽 |
 | `test_scps.py` | @FR-5.1 Option 20 协商, @FR-5.2 LAN 不启用, @FR-5.3 编译可配置 |
 | `test_signal.py` | @FR-9.1 优雅关闭 (SIGTERM/SIGINT/超时强制), @FR-9.2 统计信号, @FR-6.5 RST 清理 |
-| `test_config.py` | @FR-7.1 启动参数/配置文件, @FR-7.2 必选参数校验, @FR-7.3 可选参数 (cc-algo, keepalive, RED, WAN MTU), @FR-7.4 统计查询 |
+| `test_config.py` | @FR-7.1 启动参数/配置文件, @FR-7.2 必选参数校验, @FR-7.3 可选参数 (cc-algo, keepalive, qdisc, WAN MTU), @FR-7.4 统计查询 |
 | *E2E 隐式覆盖* | @FR-4.1 BBR (TC-E2E-001 验证), @FR-4.2 BDP 缓冲区 (TC-E2E-001/002 BDP 分析), @FR-4.3 SACK (抓包验证于 test_proxy), @FR-4.4 Window Scaling (抓包验证于 test_proxy), @FR-4.5 TCP Timestamps (抓包验证于 test_proxy), @FR-4.6 小包合并 (tcpdump 统计, TC-WANOPT-006), @FR-4.7 空闲保持 cwnd, @FR-4.8 丢包恢复, @FR-4.9 Nagle 禁用 |
 | *C 集成测试覆盖* | `test_classify_session`: @FR-6.3 连接建立超时 (LAN+WAN), @FR-6.4 TCP keepalive 死连接检测; `test_mac_pending`: @FR-2.5 MAC 保留 (SYN 阶段); `test_session_rate`: @FR-4.11 速率控制 + @FR-4.2 BDP session 缓冲区; `test_data_path`: @FR-6.5 Session 生命周期 + TC-SESS-006 stale 分组丢弃; `test_classify_adapter`: @FR-6.1 事件驱动分类 |
 

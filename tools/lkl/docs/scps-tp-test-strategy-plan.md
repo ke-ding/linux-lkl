@@ -24,14 +24,14 @@ host1 <--LAN(RTT<5ms)--> [gw1: ipacc-ng + LKL] <--WAN(RTT 400-1500ms)--> [gw2: i
 - 网关成对部署，无 IP 地址（纯 L2 bump-in-the-wire）
 - 三段 TCP 代理模型（TCP1 LAN / TCP2 WAN / TCP3 LAN），全部使用原始 host IP + `IP_TRANSPARENT`
 - WAN 侧 TCP 经 SCPS-TP 优化（BBR、SACK、大缓冲区、Option 20）
-- WAN 出口 Token Bucket + RED 速率控制
+- WAN 出口内核 HTB+FQ qdisc 速率控制
 - 4 线程模型：主线程 + LKL 内核线程 + LAN/WAN poll 线程
 
 ### 1.4 测试目标
 
 1. 验证全部功能需求正确实现
 2. 验证高时延（400-1500ms RTT）环境下 TCP 性能加速效果
-3. 验证速率控制（Token Bucket + RED）的正确性和稳定性
+3. 验证速率控制（内核 HTB+FQ qdisc）的正确性和稳定性
 4. 验证可靠性与错误处理能力
 5. 验证测试模式可用的端到端测试能力
 
@@ -227,7 +227,7 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 | 字段 | 内容 |
 |------|------|
 | **前置条件** | 主机有两块可用物理网卡（如 eth3, eth4），已加载 netmap 内核模块 |
-| **步骤** | 1. 启动 ipacc-ng `--lan eth3 --wan eth4 --wan-bandwidth 100 --wan-rtt 500`<br>2. 检查日志确认两块网卡打开成功<br>3. 检查混杂模式是否启用 |
+| **步骤** | 1. 启动 ipacc-ng `-f ipacc-ng.conf (lan=eth3, wan=eth4, wan_bandwidth=100, wan_rtt=500)`<br>2. 检查日志确认两块网卡打开成功<br>3. 检查混杂模式是否启用 |
 | **预期结果** | LAN/WAN 网卡均成功打开，日志显示接口名和 MAC 地址，网卡处于混杂模式 |
 | **验证方法** | 检查 ipacc-ng 日志输出；`ip link show eth3` / `ip link show eth4` 查看 PROMISC 标志 |
 
@@ -245,7 +245,7 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 | 字段 | 内容 |
 |------|------|
 | **前置条件** | 主机无 netmap（或指定 `--io-mode rawsock`） |
-| **步骤** | 1. 启动 ipacc-ng `--io-mode rawsock --lan eth3 --wan eth4 --wan-bandwidth 100 --wan-rtt 500`<br>2. 验证转发正常 |
+| **步骤** | 1. 启动 ipacc-ng `--io-mode rawsock -f ipacc-ng.conf (lan=eth3, wan=eth4, wan_bandwidth=100, wan_rtt=500)`<br>2. 验证转发正常 |
 | **预期结果** | 使用 AF_PACKET raw socket 收发，转发功能正常 |
 | **验证方法** | 日志确认 "io_mode=rawsock"；iperf3 验证 TCP 连通性 |
 
@@ -455,31 +455,31 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 
 ### 5.5 WAN 速率控制测试 (FR-4.11–4.16)
 
-#### TC-RATE-001: Token Bucket 速率限制 (P1)
+#### TC-RATE-001: HTB class 速率限制 (P1)
 
 | 字段 | 内容 |
 |------|------|
 | **前置条件** | 测试模式，gw1+gw2 运行，WAN 带宽设置为 50Mbps |
 | **步骤** | 1. host1 发起 iperf3 TCP 测试（尝试超过 50Mbps）<br>2. 监控 WAN 出口实际速率<br>3. 验证速率不超过 50Mbps（允许 5% 突发） |
-| **预期结果** | WAN 出口速率稳定在 50Mbps 附近（不持续超过）；`rate_ctl` 统计自洽（入队总数 = 出队总数 + 丢包总数 + 队列残留） |
-| **验证方法** | 速率统计输出（含 drain 出队计数）；tcpdump + pcap 统计吞吐量；统计计数器自洽性校验 |
+| **预期结果** | WAN 出口速率稳定在 50Mbps 附近（不持续超过）；HTB qdisc 统计自洽 |
+| **验证方法** | `tc -s qdisc` 统计输出；tcpdump + pcap 统计吞吐量 |
 
-#### TC-RATE-002: RED 丢包行为 (P1)
+#### TC-RATE-002: qdisc 丢包行为 (P1)
 
 | 字段 | 内容 |
 |------|------|
 | **前置条件** | 测试模式，WAN 带宽 50Mbps，流量超过 50Mbps |
-| **步骤** | 1. 持续发流超过 WAN 带宽<br>2. 监控 RED 统计（丢包数、丢包概率）<br>3. 验证丢包概率随队列增长而增加 |
-| **预期结果** | 队列超过 min_th 后开始丢包，概率线性增长；队列超过 max_th 后 100% 丢包 |
-| **验证方法** | 速率控制统计输出；iperf3 重传统计 |
+| **步骤** | 1. 持续发流超过 WAN 带宽<br>2. 监控 qdisc 统计（丢包数、丢包概率）<br>3. 验证丢包概率随队列增长而增加 |
+| **预期结果** | 队列超过阈值后开始丢包，概率线性增长；队列超过上限后 100% 丢包 |
+| **验证方法** | `tc -s qdisc` 统计输出；iperf3 重传统计 |
 
-#### TC-RATE-003: RED 参数可配置 (P1)
+#### TC-RATE-003: qdisc 参数可配置 (P1)
 
 | 字段 | 内容 |
 |------|------|
 | **前置条件** | 测试模式 |
-| **步骤** | 1. 以不同 RED 参数启动：`--red-min-th 20 --red-max-th 80 --red-max-p 10`<br>2. 验证 RED 行为符合配置 |
-| **预期结果** | RED 丢包阈值和最大丢包概率按配置生效 |
+| **步骤** | 1. 在配置文件中设置不同 qdisc 参数：`max_non_tcp_pct=20, pacing_burst=80`<br>2. 验证 qdisc 行为符合配置 |
+| **预期结果** | HTB+FQ 丢包阈值和调度行为按配置生效 |
 | **验证方法** | 对比不同参数下的丢包起止点和丢包率 |
 
 #### TC-RATE-004: 全流量速率控制 (P1)
@@ -495,7 +495,7 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 
 | 字段 | 内容 |
 |------|------|
-| **前置条件** | 测试模式，`--tcp-priority` 启用 |
+| **前置条件** | 测试模式，配置文件中 `tcp_priority=yes` |
 | **步骤** | 1. 同时发送 TCP 和 UDP 流量（总速率超过 WAN 带宽）<br>2. 观察 TCP 和 UDP 各自的完成时间/吞吐量 |
 | **预期结果** | TCP 流量获得优先调度（出队顺序优先），UDP 流量被延迟但不完全饿死 |
 | **验证方法** | 速率统计中 TCP class 发送量占比高于非 TCP class |
@@ -504,9 +504,9 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 
 | 字段 | 内容 |
 |------|------|
-| **前置条件** | 测试模式，`--tcp-priority --min-non-tcp-ratio 20` |
+| **前置条件** | 测试模式，配置文件中 `tcp_priority=yes, max_non_tcp_pct=20` |
 | **步骤** | 1. TCP 流量满载<br>2. 同时发送 UDP 流量<br>3. 观察 UDP 获得的最小带宽 |
-| **预期结果** | UDP 流量至少获得 20% WAN 带宽（不低于 `min_non_tcp_ratio`） |
+| **预期结果** | UDP 流量至少获得 20% WAN 带宽（不低于 `max_non_tcp_pct`） |
 | **验证方法** | 统计 UDP 发送速率，确认 ≥ WAN 带宽 × 20% |
 
 #### TC-RATE-007: 速率控制多线程锁安全 (P1)
@@ -514,9 +514,9 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 | 字段 | 内容 |
 |------|------|
 | **前置条件** | 测试模式，WAN 带宽 50Mbps |
-| **步骤** | 1. 建立 32 条 TCP session<br>2. 所有流同时满带宽发送（触发 WAN poll 线程和主线程 drain 路径高并发 enqueue/dequeue）<br>3. 持续运行 10 分钟，监控无死锁、无数据竞态 |
-| **预期结果** | 无死锁、无崩溃；速率控制统计计数一致（入队总数 = 出队总数 + 丢包总数 + 队列残留） |
-| **验证方法** | 长时间运行后检查进程存活；统计计数器自洽性（enqueue_cnt == dequeue_cnt + drop_cnt + qlen） |
+| **步骤** | 1. 建立 32 条 TCP session<br>2. 所有流同时满带宽发送（触发高并发 enqueue/dequeue）<br>3. 持续运行 10 分钟，监控无死锁、无数据竞态 |
+| **预期结果** | 无死锁、无崩溃；qdisc 统计计数一致 |
+| **验证方法** | 长时间运行后检查进程存活；`tc -s qdisc` 统计计数器 |
 
 ### 5.6 SCPS-TP Option 20 测试 (FR-5)
 
@@ -553,7 +553,7 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 
 | 字段 | 内容 |
 |------|------|
-| **前置条件** | 测试模式，`--max-sessions 10` |
+| **前置条件** | 测试模式，配置文件中 `max_sessions=10` |
 | **步骤** | 1. 从 host1 发起 15 条 TCP 连接到 host2<br>2. 观察第 11 条的连接行为 |
 | **预期结果** | 前 10 条正常建立；第 11 条被拒绝（SYN 不响应或 RST），日志输出 WARN；统计 `sessions_dropped` > 0 |
 | **验证方法** | iperf3 结果统计；日志输出 |
@@ -562,7 +562,7 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 
 | 字段 | 内容 |
 |------|------|
-| **前置条件** | 测试模式，`--connect-timeout 5000`（5秒） |
+| **前置条件** | 测试模式，配置文件中 `connect_timeout=5000`（5秒） |
 | **步骤** | 1. gw1 收到 LAN SYN 后，gw2 不响应 WAN SYN（模拟 gw2 离线）<br>2. 等待超过 5 秒 |
 | **预期结果** | gw1 在 5 秒后关闭该 session；统计 `sessions_timeout` > 0 |
 | **验证方法** | 日志时间戳验证超时间隔；统计输出 |
@@ -571,7 +571,7 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 
 | 字段 | 内容 |
 |------|------|
-| **前置条件** | 测试模式，session 已建立，`--keepalive-time 30 --keepalive-intvl 5 --keepalive-cnt 3` |
+| **前置条件** | 测试模式，session 已建立，配置文件中 `keepalive_time=30, keepalive_intvl=5, keepalive_cnt=3` |
 | **步骤** | 1. 断开虚拟 WAN 链路（模拟物理链路中断）<br>2. 等待 keepalive 超时（`keepalive-time + keepalive-intvl × keepalive-cnt = 30 + 5×3 = 45s`）<br>3. 通过 `getsockopt(TCP_KEEPIDLE/TCP_KEEPINTVL/TCP_KEEPCNT)` 验证 socket 参数 |
 | **预期结果** | 死连接在 ~45s 后被清理；`session_registry` 中对应条目释放；日志记录；socket option 值与配置一致 |
 | **验证方法** | 超时后检查 session 数量下降；日志确认清理时间；`getsockopt` 验证 keepalive 参数 |
@@ -607,12 +607,12 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 
 ### 5.8 配置管理测试 (FR-7)
 
-#### TC-CFG-001: 命令行参数解析 (P1)
+#### TC-CFG-001: 配置文件参数解析 (P1)
 
 | 字段 | 内容 |
 |------|------|
 | **前置条件** | 测试模式 |
-| **步骤** | 以完整参数启动：`ipacc-ng --test-mode --wan-bandwidth 100 --wan-rtt 500 --max-sessions 4096 --cc-algo bbr --connect-timeout 10000 --keepalive-time 60 --log-file /tmp/ipacc.log --log-level info --red-min-th 30 --red-max-th 70 --red-max-p 5 --tcp-priority --min-non-tcp-ratio 15 --scps-tp` |
+| **步骤** | 以配置文件启动：`ipacc-ng --test-mode -f ipacc-ng.conf`，配置文件包含：`wan_bandwidth=100, wan_rtt=500, max_sessions=4096, cc_algo=bbr, connect_timeout=10000, keepalive_time=60, log_file=/tmp/ipacc.log, log_level=info, max_non_tcp_pct=15, pacing_burst=80, scps_tp=yes` |
 | **预期结果** | 所有配置项正确解析，日志输出对应的配置值 |
 | **验证方法** | 启动日志中打印的配置信息逐项核对 |
 
@@ -621,7 +621,7 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 | 字段 | 内容 |
 |------|------|
 | **前置条件** | 非测试模式 |
-| **步骤** | 1. 缺少 `--wan-bandwidth` 启动<br>2. 缺少 `--lan` 启动 |
+| **步骤** | 1. 配置文件中缺少 `wan_bandwidth` 启动<br>2. 配置文件中缺少 `lan` 启动 |
 | **预期结果** | 启动失败，输出明确的错误信息，退出码非零 |
 | **验证方法** | 检查退出码和 stderr |
 
@@ -630,8 +630,8 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 | 字段 | 内容 |
 |------|------|
 | **前置条件** | 测试模式 |
-| **步骤** | 以最小参数启动：`ipacc-ng --test-mode --wan-bandwidth 100 --wan-rtt 500` |
-| **预期结果** | 可选参数使用文档定义默认值：`--max-sessions 4096`, `--cc-algo bbr`, `--connect-timeout 30000` 等 |
+| **步骤** | 以最小配置文件启动：`ipacc-ng --test-mode -f ipacc-ng.conf`（配置文件仅含 `wan_bandwidth=100, wan_rtt=500`） |
+| **预期结果** | 可选参数使用配置文件定义默认值：`max_sessions 4096`, `cc_algo bbr`, `connect_timeout 30000` 等 |
 | **验证方法** | 日志输出默认值核对 |
 
 #### TC-CFG-004: 配置参数无效值/边界值校验 (P1)
@@ -639,7 +639,7 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 | 字段 | 内容 |
 |------|------|
 | **前置条件** | 测试模式 |
-| **步骤** | 依次以无效参数启动：<br>1. `--wan-bandwidth 0` → 应拒绝<br>2. `--wan-bandwidth -100` → 应拒绝<br>3. `--wan-rtt 0` → 应拒绝<br>4. `--wan-rtt -500` → 应拒绝<br>5. `--cc-algo no_such_algo` → 应拒绝<br>6. `--max-sessions -1` → 应拒绝<br>7. `--max-sessions 0` → 应拒绝<br>8. `--red-min-th 80 --red-max-th 20` (min > max) → 应拒绝<br>9. `--lkl-memory 0` → 应拒绝 |
+| **步骤** | 依次以无效配置启动：<br>1. `wan_bandwidth=0` → 应拒绝<br>2. `wan_bandwidth=-100` → 应拒绝<br>3. `wan_rtt=0` → 应拒绝<br>4. `wan_rtt=-500` → 应拒绝<br>5. `cc_algo=no_such_algo` → 应拒绝<br>6. `max_sessions=-1` → 应拒绝<br>7. `max_sessions=0` → 应拒绝<br>8. `lkl_memory=0` → 应拒绝 |
 | **预期结果** | 所有无效输入被拒绝，输出明确错误信息（指明哪个参数、合法范围），退出码非零 |
 | **验证方法** | 检查退出码和 stderr 错误信息 |
 
@@ -710,7 +710,7 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 | 字段 | 内容 |
 |------|------|
 | **前置条件** | 无物理网卡可用 |
-| **步骤** | `ipacc-ng --test-mode --wan-bandwidth 100 --wan-rtt 500` |
+| **步骤** | `ipacc-ng --test-mode -f ipacc-ng.conf` |
 | **预期结果** | 正常启动，使用 TAP + socketpair 替代物理网卡 |
 | **验证方法** | 进程正常启动；iperf3 可建立连接 |
 
@@ -742,7 +742,7 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 
 | 字段 | 内容 |
 |------|------|
-| **配置** | WAN 100Mbps, RTT 分别 400ms / 800ms / 1500ms<br>注: 100Mbps×1500ms BDP=18.75MB，缓冲区上限 32MB 不构成瓶颈，100Mbps 接近线速可达 |
+| **配置** | WAN 100Mbps, RTT 分别 400ms / 800ms / 1500ms<br>注: 100Mbps×1500ms BDP=18.75MB，缓冲区上限 256MB 不构成瓶颈，100Mbps 接近线速可达 |
 | **步骤** | 每种 RTT 配置下传输 50MB |
 | **预期结果** | 吞吐量维持在 100Mbps 附近（典型值 > 85Mbps）；RTT 增大不应导致吞吐崩溃 |
 | **验证方法** | iperf3 吞吐量对比；对比无代理直连的吞吐提升比例 |
@@ -762,8 +762,8 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 |------|------|
 | **配置** | WAN 100Mbps, RTT 500ms |
 | **步骤** | 同时传输 TCP 数据 + UDP 流 + ICMP ping |
-| **预期结果** | TCP 数据完整；UDP 流到达（可能部分被 RED 丢弃）；ICMP 正常穿越 |
-| **验证方法** | 各协议连通性测试；速率控制统计 UDP 丢包记录 |
+| **预期结果** | TCP 数据完整；UDP 流到达（可能部分被 qdisc 丢弃）；ICMP 正常穿越 |
+| **验证方法** | 各协议连通性测试；qdisc 统计 UDP 丢包记录 |
 
 #### TC-E2E-005: Session 建立→传输→关闭完整生命周期 (P0)
 
@@ -789,11 +789,11 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 | **度量** | 吞吐量 (Gbps)；CPU 使用率；中断数 |
 | **目标** | 零时延吞吐 > 0.9 Gbps；400ms RTT 吞吐 > 0.45 Gbps；800ms RTT 吞吐 > 0.22 Gbps |
 
-**性能目标推导依据：** session 缓冲区上限 `SESS_BUF_MAX = 32MB`（详细设计 §3.7.1）构成 TCP receive window 硬上限：
-- 400ms RTT: 理论最大 = 32MB / 0.4s = 640Mbps，保守目标 450Mbps（效率系数 ~0.7）
-- 800ms RTT: 理论最大 = 32MB / 0.8s = 320Mbps，保守目标 220Mbps（效率系数 ~0.7）
+**性能目标推导依据：** session 缓冲区上限 `SESS_BUF_MAX = 256MB`（详细设计 §3.7.1）构成 TCP receive window 硬上限：
+- 400ms RTT: 理论最大 = 256MB / 0.4s = 5120Mbps，保守目标 450Mbps（效率系数 ~0.7）
+- 800ms RTT: 理论最大 = 256MB / 0.8s = 2560Mbps，保守目标 220Mbps（效率系数 ~0.7）
 
-若后续提升 SESS_BUF_MAX（如增至 64MB），需同步更新此目标值。当前目标为 32MB 缓冲区约束下的可达值。
+若后续调整 SESS_BUF_MAX，需同步更新此目标值。当前目标为 256MB 缓冲区约束下的可达值。
 
 #### TC-PERF-002: 多流吞吐 (P2)
 
@@ -826,7 +826,7 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 
 | 字段 | 内容 |
 |------|------|
-| **步骤** | 设置较小 LKL 内存（`--lkl-memory 16`），max_sessions=1000，持续建立连接<br>注：测试模式下 16MB LKL 内存可能仍足够容纳所有 session，需结合内核内存压力注入（如 `stress-ng --vm` 占用 host 内存间接施压）才能有效触发内存分配失败路径 |
+| **步骤** | 设置较小 LKL 内存（配置文件中 `lkl_memory=16`），max_sessions=1000，持续建立连接<br>注：测试模式下 16MB LKL 内存可能仍足够容纳所有 session，需结合内核内存压力注入（如 `stress-ng --vm` 占用 host 内存间接施压）才能有效触发内存分配失败路径 |
 | **预期结果** | 内存不足时关闭对应连接、记录日志；不影响其他正常连接；不崩溃 |
 | **验证方法** | 无 SIGSEGV/SIGABRT；ERROR 日志记录内存失败 |
 
@@ -897,12 +897,12 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 | TC-BND-002 | TCP window size = 0 (零窗口) | 暂停发送，等待窗口更新 |
 | TC-BND-003 | WAN RTT = 0（直连） | 正常转发，速率控制仍生效 |
 | TC-BND-004 | WAN RTT = 3000ms（极端） | 连接可建立，超时参数需适配 |
-| TC-BND-005 | Buffer = SESS_BUF_MAX (32MB) | 不越界 |
+| TC-BND-005 | Buffer = SESS_BUF_MAX (256MB) | 不越界 |
 | TC-BND-006 | 最大帧长 (IPACC_MAX_FRAME=1522) | 正常处理 |
 | TC-BND-007 | session count = 0 时统计查询 | 不崩溃，输出零值 |
 | TC-BND-008 | LKL cmdline `tcp_slow_start_after_idle=0` 生效 | TC-WANOPT-007 已验证 cwnd 不重置 |
 | TC-BND-009 | LKL cmdline `mem=<N>M` 限制生效 | 检查 LKL 内核可用内存不超配置值 |
-| TC-BND-010 | `--cc-algo cubic` (备选算法) | WAN socket 正确设置为 CUBIC 而非 BBR |
+| TC-BND-010 | 配置文件中 `cc_algo=cubic` (备选算法) | WAN socket 正确设置为 CUBIC 而非 BBR |
 | TC-BND-011 | LKL 内核未 patch (CONFIG_LKL_TCP_PROXY=n) | ipacc-ng 启动时检测并记录 WARN；tcp_hook 注册失败，退出码非零 |
 | TC-BND-012 | LKL 内核未 patch (CONFIG_TCP_SCPS_TP=n)，使用 `--scps-tp` | 启动时检测，记录 WARN "SCPS-TP not supported by kernel"，setsockopt 返回 -1，连接仍建立 |
 
@@ -914,9 +914,8 @@ L5 压力测试    极限负载/长时稳定性    专用测试环境
 
 以下变更必须执行完整回归：
 
-- 修改 `lkl_proxy.c`（代理核心）
+- 修改 `proxy.c`（代理核心）
 - 修改 `netio_netmap.c` 或 `netio_rawsock.c`（I/O 路径）
-- 修改 `rate_ctl.c`（速率控制）
 - 修改 LKL 内核 patch（`tcp_input.c`, `tcp_output.c`, `inet_hashtables.c`）
 - 修改 `session.c`（session 管理）
 - 新增内核配置选项
@@ -943,7 +942,7 @@ tools/lkl/tests/
 ├── conftest.py               # pytest 配置 + fixture（启动/停止 ipacc-ng 实例）
 ├── test_proxy.py             # TCP 代理功能测试
 ├── test_forward.py           # L2 转发功能测试
-├── test_rate_ctl.py          # 速率控制测试
+├── test_qdisc.py             # qdisc 速率控制测试
 ├── test_scps.py              # SCPS-TP Option 20 测试
 ├── test_signal.py            # 信号处理测试
 ├── test_config.py            # 配置测试
@@ -958,7 +957,7 @@ tools/lkl/tests/
 
 LKL 是嵌入式内核 library，标准 userspace gcov 无法直接使用。覆盖率采集方案：
 
-- **关键模块单元覆盖率**：提取 `lkl_proxy.c`、`rate_ctl.c`、`session.c`、`classify.c` 的纯逻辑函数，在 host 环境下独立编译桩测试（不依赖 LKL 内核符号）
+- **关键模块单元覆盖率**：提取 `proxy.c`、`session.c`、`classify.c` 的纯逻辑函数，在 host 环境下独立编译桩测试（不依赖 LKL 内核符号）
 - **集成覆盖率**：LKL 内核编译时启用 `CONFIG_GCOV_KERNEL`（若内核支持），配合 `gcov-kernel` 或手动解析 `/sys/kernel/debug/gcov/` 获取
 - **备选方案**：使用 `kcov`（若 LKL 内核支持）进行基于 fuzzing 的覆盖率统计
 - **最低要求**：若无内核覆盖率工具，至少通过函数级代码审查确认热点路径已覆盖
@@ -1013,7 +1012,7 @@ test:
 | LKL 内核 patch 未合并导致功能缺失 | 高 | 高 | 启动时检测关键内核特性，缺失时跳过对应 test case 并标记 SKIP |
 | 高时延模拟不准确 | 低 | 低 | `tc netem` 相对可靠；物理测试时使用卫星链路模拟器 |
 | SCPS-TP Option 20 对端不支持 | 中 | 低 | 设计上支持降级（FR-5 兜底），测试覆盖降级路径 |
-| RED 参数调优未完成 | 中 | 中 | 使用设计文档默认值先通测，调优作为单独测试轮次 |
+| qdisc 参数调优未完成 | 中 | 中 | 使用设计文档默认值先通测，调优作为单独测试轮次 |
 
 ---
 
@@ -1034,7 +1033,7 @@ test:
 | P2 用例通过率 | ≥ 95% |
 | 24 小时长稳测试 | 无内存泄漏、无 fd 泄漏、无崩溃 |
 | 性能达标 | 零时延吞吐 > 0.9 Gbps；高时延吞吐不低于目标 |
-| 代码覆盖率（关键模块） | `lkl_proxy.c` > 80%, `rate_ctl.c` > 75%, `session.c` > 80% |
+| 代码覆盖率（关键模块） | `proxy.c` > 80%, `session.c` > 80% |
 
 ---
 
@@ -1050,7 +1049,7 @@ test:
 |------|------|------|
 | Blocker | 系统不可用、数据损坏 | 转发环崩溃、数据内容错误 |
 | Critical | 核心功能不可用 | TCP 代理无法建立连接 |
-| Major | 功能可用但有明显缺陷 | RED 丢包概率计算不准 |
+| Major | 功能可用但有明显缺陷 | qdisc 丢包概率计算不准 |
 | Minor | 边缘场景问题 | 日志格式不美观 |
 | Trivial | 不影响功能 | 注释拼写错误 |
 
@@ -1096,12 +1095,12 @@ ip netns exec server_ns ip link set ipacc-tap1 up
 # 4. 启动 gw1/gw2 (由外部 test harness fork 管理)
 #    此处仅为示意，实际由 pytest fixture 控制生命周期
 echo "=== 启动 gw1 ==="
-./ipacc-ng --test-mode --wan-bandwidth $WAN_BW --wan-rtt $WAN_RTT \
+./ipacc-ng --test-mode -f ipacc-ng.conf \
     --log-file $GW1_LOG --log-level debug &
 GW1_PID=$!
 
 echo "=== 启动 gw2 ==="
-./ipacc-ng --test-mode --wan-bandwidth $WAN_BW --wan-rtt $WAN_RTT \
+./ipacc-ng --test-mode -f ipacc-ng.conf \
     --log-file $GW2_LOG --log-level debug &
 GW2_PID=$!
 

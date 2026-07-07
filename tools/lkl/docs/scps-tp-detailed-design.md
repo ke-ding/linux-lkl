@@ -1,4 +1,4 @@
-# SCPS-TP 透明网关详细设计文档 v3
+# SCPS-TP 透明网关详细设计文档 v4
 
 ## 1. 引言
 
@@ -8,7 +8,7 @@
 
 ### 1.2 设计输入
 
-- [SCPS-TP 透明网关概要设计文档 v3](./scps-tp-high-level-design.md)
+- [SCPS-TP 透明网关概要设计文档 v4](./scps-tp-high-level-design.md)
 - [SCPS-TP 透明网关需求分析文档 v2](./scps-tp-requirements-analysis.md)
 - LKL 现有代码库（`tools/lkl/lib/virtio_net.c`、`tools/lkl/include/lkl.h` 等）
 - LKL 构建系统（`tools/lkl/Makefile`、`tools/lkl/Targets`、`tools/lkl/Makefile.autoconf`）
@@ -36,28 +36,36 @@
 ```
 tools/lkl/
 ├── ipacc-ng/
-│   ├── main.c                 # 入口、初始化、事件循环、信号处理
+│   ├── main.c                 # 入口、初始化、事件循环、信号处理、qdisc 配置
 │   ├── main.h                 # 全局上下文 struct ipacc_ctx，宏定义
 │   ├── netio.c                # 适配层 + 工厂函数 + LKL netdev 创建
 │   ├── netio.h                # netio 接口定义
 │   ├── netio_netmap.c         # netmap 物理网卡 I/O 实现
 │   ├── netio_rawsock.c        # raw socket 物理网卡 I/O 实现（fallback）
+│   ├── netio_fd.c             # fd 物理网卡 I/O 实现（测试模式，socketpair）
+│   ├── netio_udp_tunnel.c     # UDP 隧道封装（ETH/IP/UDP 包装 WAN 链路）
+│   ├── netio_udp_tunnel.h     # UDP 隧道接口
 │   ├── classify.c             # L2 包分类器
 │   ├── classify.h
-│   ├── lkl_proxy.c            # TCP 代理核心（三段模型 + IP_TRANSPARENT）
-│   ├── lkl_proxy.h
-│   ├── session.c              # Session 生命周期管理
+│   ├── proxy.c                # TCP 代理核心（三段模型 + IP_TRANSPARENT）
+│   ├── proxy.h
+│   ├── ipmac.c                # IP→MAC 映射表（256-bucket hash + 8-slot CLOCK cache）
+│   ├── ipmac.h
+│   ├── session.c              # Session 生命周期管理 + MAC Pending Table
 │   ├── session.h
 │   ├── tcp_hook.c             # L2 netdev hook 注册与管理
 │   ├── tcp_hook.h
-│   ├── rate_ctl.c             # WAN 出口速率控制
-│   ├── rate_ctl.h
-│   ├── config.c               # 配置解析（命令行 + 配置文件）
+│   ├── config.c               # 配置解析（配置文件 + 命令行）
 │   ├── config.h
 │   ├── stats.c                # 统计收集
 │   ├── stats.h
 │   ├── log.c                  # 分级日志
-│   └── log.h
+│   ├── log.h
+│   ├── license.c              # 许可证验证（Zynq FPGA DNA + NIC MAC）
+│   ├── license.h
+│   ├── anti_re.c              # 反逆向工程保护
+│   ├── anti_re.h
+│   └── ipacc-ng.conf          # 示例配置文件
 ├── include/lkl/linux/
 │   └── tcp_scps_tp.h          # 新增：SCPS-TP Option 20 userspace 常量
 ```
@@ -66,11 +74,13 @@ tools/lkl/
 
 `tools/lkl/ipacc-ng/Build`:
 ```
-ipacc-ng-y := main.o netio.o classify.o lkl_proxy.o \
-              session.o tcp_hook.o rate_ctl.o config.o stats.o log.o
+ipacc-ng-y := main.o netio.o classify.o proxy.o ipmac.o \
+              session.o tcp_hook.o config.o stats.o log.o license.o \
+              anti_re.o netio_udp_tunnel.o
 # 根据 autoconf 选择 netio 后端
 ipacc-ng-$(LKL_HOST_CONFIG_NETMAP) += netio_netmap.o
 ipacc-ng-$(LKL_HOST_CONFIG_RAWSOCK) += netio_rawsock.o
+ipacc-ng-$(LKL_HOST_CONFIG_IPACC_TEST_MODE) += netio_fd.o
 ```
 
 ### 2.3 Targets 修改
@@ -163,10 +173,13 @@ struct ipacc_ctx {
 	int                   wan_listen_fd;  /* WAN 侧监听 socket */
 	int                   epoll_fd;       /* LKL epoll fd */
 	struct session_registry  sessions;
-	struct mac_pending_table mac_pending;  /* 待匹配 MAC 表 */
+	struct mac_pending_table mac_pending;  /* 待匹配五元组表 */
+	struct ipmac_table    ipmac;          /* IP→MAC 映射表 */
 
-	/* 速率控制 */
-	struct rate_ctl       rate_ctl;
+	/* BDP 派生参数 */
+	uint64_t              per_socket_buf; /* 每方向 socket 缓冲区大小 */
+	int                   wan_raw_sock;   /* AF_PACKET raw socket (非TCP转发) */
+	int                   forward_only;   /* 旁路模式：跳过 LKL 代理 */
 
 	/* 统计 */
 	struct ipacc_stats    stats;
@@ -203,7 +216,7 @@ void ipacc_shutdown(struct ipacc_ctx *ctx);
 
 | 线程 | 创建者 | 职责 |
 |------|-------|------|
-| 主线程 (main) | 进程入口 | 初始化、信号处理、epoll 代理循环、rate_ctl drain |
+| 主线程 (main) | 进程入口 | 初始化、信号处理、epoll 代理循环 |
 | LKL 内核线程 | `lkl_start_kernel()` | 运行 LKL 内核（TCP/IP 协议栈、网络子系统） |
 | LAN poll 线程 | `lkl_netdev_add()` → `virtio_net.c:poll_thread` | poll LAN netio 后端，驱动 LAN netdev 的 RX/TX |
 | WAN poll 线程 | `lkl_netdev_add()` → `virtio_net.c:poll_thread` | poll WAN netio 后端，驱动 WAN netdev 的 RX/TX |
@@ -212,80 +225,46 @@ void ipacc_shutdown(struct ipacc_ctx *ctx);
 
 > **设计说明：** 此 4 线程模型是对 HLD §5.1 双循环事件模型的细化。HLD 中的 host 主循环职责在此分解到 LAN/WAN poll 线程；LKL 代理循环对应此处的主线程。此调整是 LKL virtio_net 框架的客观约束所致，功能上等价于 HLD 所述模型。
 
-**主循环职责：** 主线程仅负责代理事件循环和速率控制出队：
+**主循环职责：** 主线程仅负责代理事件循环：
 
 ```
 main()
   │
-  ├─ 1. ipacc_cfg_parse(&ctx->cfg, argc, argv)
-  │     解析命令行 + 配置文件，填充 ipacc_cfg
+  ├─ 1. g_ctx = calloc(1, sizeof(*g_ctx))
+  │     分配全局上下文
   │
-  ├─ 2. ipacc_log_init(&ctx->cfg.log)
+  ├─ 2. anti_re_early_init()
+  │     反逆向工程早期初始化（ptrace 自附加等）
+  │
+  ├─ 3. ipacc_cfg_parse(&g_ctx->cfg, argc, argv)
+  │     解析配置文件（-f/--config-file），填充 ipacc_cfg
+  │
+  ├─ 4. ipacc_log_init(level, path)
   │     打开日志文件或使用 stderr，设置日志级别
   │
-  ├─ 3. ipacc_sig_init(&ctx->sig)
+  ├─ 5. ipacc_sig_init()
   │     注册 SIGTERM/SIGINT → ipacc_sig_handler
   │     注册 SIGUSR1 → ipacc_sig_handler
   │
-  ├─ 4. ctx->lan_netio = ipacc_netio_create(ctx->cfg.net.lan_ifname, ctx->cfg.net.io_mode)
-  │     ctx->wan_netio = ipacc_netio_create(ctx->cfg.net.wan_ifname, ctx->cfg.net.io_mode)
-  │     根据接入方式（netmap/rawsock）创建 LAN/WAN netio 后端实例
-  │     设置混杂模式，初始化 RX/TX ring
-  │     注意：此时仅创建后端，尚未与 LKL netdev 绑定
+  ├─ 6. anti_integrity_check() + anti_bp_scan()
+  │     代码完整性校验（.text SHA-256）+ 断点扫描
   │
-  ├─ 5. lkl_init(&lkl_host_ops)
-  │     初始化 LKL 内核 library
+  ├─ 7. anti_timing_start() + check_license() + anti_timing_end(500000)
+  │     许可证验证（含时序保护，防止单步调试绕过）
   │
-  ├─ 6. 构造 LKL cmdline 并启动内核:
-  │     char cmdline[256];
-  │     snprintf(cmdline, sizeof(cmdline),
-  │              "mem=%luM tcp_slow_start_after_idle=0",
-  │              ctx->cfg.lkl_memory_mb);
-  │     lkl_start_kernel(cmdline);
-  │     启动 LKL 内核线程。
-  │     mem= 设置 LKL 内核可用内存大小。
-  │     tcp_slow_start_after_idle=0 禁用空闲后慢启动复位，满足 FR-4.7。
+  ├─ 8. ipacc_cfg_validate(&g_ctx->cfg)
+  │     配置验证
   │
-  ├─ 7. mac_pending_init(&ctx->mac_pending)
-  │     初始化 MAC pending 表 (mutex + 清零 entries 数组)。
-  │     必须在 netdev 创建 (poll 线程启动) 前完成，因 poll 线程的
-  │     adapter_rx() 路径会在收到首帧 SYN 时调用 mac_pending_store()。
+  ├─ 9. ipacc_init(g_ctx)
+  │     初始化所有子系统（详见 ipacc_init 流程）
   │
-  ├─ 8. ipacc_netdev_create(ctx, ctx->lan_netio, NETIO_ROLE_LAN)
-  │     ipacc_netdev_create(ctx, ctx->wan_netio, NETIO_ROLE_WAN)
-  │     为 LAN/WAN 分别创建适配 lkl_netdev，内部调用 lkl_netdev_add() 获取 nd_id 存入 ctx
-  │     任一返回 NULL：记录 ERR 日志，跳转 cleanup 标签释放已创建资源
-  │     注意：lkl_netdev_add() 内部创建 poll 线程，此时 netdev 尚未 UP，
-  │     poll 线程虽已创建但 RX 路径不会产生有效事件
+  ├─ 10. anti_integrity_check() + anti_bp_scan()
+  │      初始化后再次完整性校验
   │
-  ├─ 9. tcp_hook_register(ctx->lan_nd_id, TCP_HOOK_LAN)
-  │     tcp_hook_register(ctx->wan_nd_id, TCP_HOOK_WAN)
-  │     在两侧 netdev RX 路径注册 tcp_hook
-  │
-  ├─ 10. lkl_proxy_init(ctx)
-  │     创建 ctx->epoll_fd = lkl_epoll_create(0)
-  │     创建 LAN listen socket (IP_TRANSPARENT, SO_BINDTODEVICE=lan, INADDR_ANY:0)
-  │     创建 WAN listen socket (IP_TRANSPARENT, SO_BINDTODEVICE=wan, INADDR_ANY:0)
-  │     加入 epoll
-  │
-  ├─ 11. lkl_if_up(lkl_netdev_get_ifindex(ctx->lan_nd_id))
-  │      lkl_if_up(lkl_netdev_get_ifindex(ctx->wan_nd_id))
-  │      netdev UP 后才开始接收数据包。此时 tcp_hook 和 listen socket 均已就绪，
-  │      避免 TCP SYN 到达时无监听方导致 RST 的竞态窗口
-  │
-  ├─ 12. if (rate_ctl_init(&ctx->rate_ctl, &ctx->cfg.rate) < 0)
-  │       记录 ERR 日志，跳转 cleanup 标签
-  │      初始化 Token Bucket + RED 状态，失败通常因 lkl_mutex_alloc() 返回 NULL
-  │
-  ├─ 13. ctx->sig.running = 1
-  │
-  └─ 14. ipacc_run(ctx)
+  └─ 11. ipacc_run(g_ctx)
          while (ctx->sig.running) {
-           /* LKL epoll 代理事件循环（处理新连接 + 数据中继 + 超时） */
-           lkl_proxy_poll(ctx);
-           /* WAN 速率控制队列出队（经 WAN NIC 发出积压分组） */
-           rate_ctl_drain(&ctx->rate_ctl, ctx->wan_netio);
-           /* 信号检测 */
+           if (!ctx->cfg.forward_only)
+             lkl_proxy_poll(ctx);
            if (ctx->sig.terminate) ipacc_shutdown(ctx);
            if (ctx->sig.stats) { ipacc_stats_dump(ctx); ctx->sig.stats = 0; }
          }
@@ -302,7 +281,7 @@ ipacc_shutdown(ctx):
   3. tcp_hook_unregister(ctx->lan_nd_id, TCP_HOOK_LAN)
      tcp_hook_unregister(ctx->wan_nd_id, TCP_HOOK_WAN)
   4. lkl_sys_halt()                   ← 停止 LKL 内核（触发 poll 线程退出 + netdev adapter_free 清理）
-  5. rate_ctl_destroy(&ctx->rate_ctl) ← 释放队列中残留数据 + 销毁锁（poll 线程已退出，无并发）
+  5. lkl_sys_close(ctx->wan_raw_sock)  ← 关闭 AF_PACKET raw socket
   6. ipacc_netio_destroy(ctx->lan_netio)
      ipacc_netio_destroy(ctx->wan_netio)
   7. ipacc_stats_dump(ctx)            ← 输出最终统计
@@ -341,14 +320,18 @@ LAN netio ops->rx() 被 LKL poll 线程调用:
   ├─ classify_packet(frame) → pkt_info
   │
   ├─ if (pkt_info.pkt_type == PKT_TCP):
-  │     /* TCP 帧：存储 MAC 到 pending session，返回给 LKL */
-  │     if (pkt_info.is_syn)
-  │         mac_pending_store(&ctx->mac_pending, &pkt_info.tuple, pkt_info.smac, pkt_info.dmac, pkt_info.has_vlan, pkt_info.vlan_tpid, pkt_info.vlan_tci)
+  │     /* TCP 帧：更新 IP-MAC 映射，存储五元组到 pending 表，返回给 LKL */
+  │     if (pkt_info.is_syn) {
+  │         ipmac_update(&ctx->ipmac, pkt_info.tuple.src_ip, pkt_info.smac,
+  │                      pkt_info.tuple.dst_ip, pkt_info.dmac,
+  │                      pkt_info.has_vlan, pkt_info.vlan_tpid, pkt_info.vlan_tci);
+  │         mac_pending_store(&ctx->mac_pending, &pkt_info.tuple);
+  │     }
   │     返回 frame 给 LKL (经 virtio RX queue → LKL TCP/IP 栈)
   │
   └─ else:
-        /* 非 TCP 帧：直接 L2 转发到 WAN，不进入 LKL */
-        rate_ctl_enqueue(&ctx->rate_ctl, frame, len, RATE_CTL_CLASS_NON_TCP, ctx->wan_netio)
+        /* 非 TCP 帧：通过 AF_PACKET raw socket 转发到 WAN，经内核 qdisc 调度 */
+        lkl_sys_sendto(ctx->wan_raw_sock, frame, len, 0, ...)
         继续读下一帧（非 TCP 不返回给 LKL）
 ```
 
@@ -362,9 +345,13 @@ WAN netio ops->rx() 被 LKL poll 线程调用:
   ├─ classify_packet(frame) → pkt_info
   │
   ├─ if (pkt_info.pkt_type == PKT_TCP):
-  │     /* TCP 帧：存储 MAC，返回给 LKL */
-  │     if (pkt_info.is_syn)
-  │         mac_pending_store(&ctx->mac_pending, &pkt_info.tuple, pkt_info.smac, pkt_info.dmac, pkt_info.has_vlan, pkt_info.vlan_tpid, pkt_info.vlan_tci)
+  │     /* TCP 帧：更新 IP-MAC 映射，存储五元组，返回给 LKL */
+  │     if (pkt_info.is_syn) {
+  │         ipmac_update(&ctx->ipmac, pkt_info.tuple.src_ip, pkt_info.smac,
+  │                      pkt_info.tuple.dst_ip, pkt_info.dmac,
+  │                      pkt_info.has_vlan, pkt_info.vlan_tpid, pkt_info.vlan_tci);
+  │         mac_pending_store(&ctx->mac_pending, &pkt_info.tuple);
+  │     }
   │     返回 frame 给 LKL
   │
   └─ else:
@@ -382,13 +369,11 @@ WAN netio ops->tx() 被 LKL virtio TX queue 调用:
   │
   ├─ 从帧中解析五元组 → session_lookup_by_tuple()
   │   │
-  │   ├─ 命中: 用 session->orig_smac / orig_dmac 重写以太网帧头
+  │   ├─ 命中: ipmac_lookup(&ctx->ipmac, dst_ip, &mac, ...) → MAC 头重写 + VLAN 重建
   │   │
   │   └─ 未命中 (stale 分组, session 已关闭): 丢弃帧, ctx->stats.tx_stale_drop++, 返回
   │
-  └─ rate_ctl_enqueue(&ctx->rate_ctl, frame, len, RATE_CTL_CLASS_TCP, ctx->wan_netio)
-     (rate_ctl 内部：令牌足够 + 队列为空 → 直接发出到 WAN NIC；
-      否则入队 → 由主循环 rate_ctl_drain() 出队发出)
+  └─ 通过 LKL netdev TX 路径 → 自动经过 WAN 接口上的 HTB+FQ qdisc 调度 → WAN NIC
 ```
 
 **LAN netio 后端 `ops->tx()` 数据流：**
@@ -400,14 +385,14 @@ LAN netio ops->tx() 被 LKL virtio TX queue 调用:
   │
   ├─ 从帧中解析五元组 → session_lookup_by_tuple()
   │   │
-  │   ├─ 命中: 用 session->orig_smac / orig_dmac 重写以太网帧头
+  │   ├─ 命中: ipmac_lookup(&ctx->ipmac, dst_ip, &mac, ...) → MAC 头重写 + VLAN 重建
   │   │
   │   └─ 未命中 (stale 分组, session 已关闭): 丢弃帧, ctx->stats.tx_stale_drop++, 返回
   │
   └─ ipacc_netio_tx(lan_netio, frame, len)  ← 直接发出，不经过速率控制
 ```
 
-**关键：** LKL TCP 出向包从 WAN netdev 的 `ops->tx()` 流入 rate_ctl，非 TCP LAN→WAN 包从 LAN netdev 的 `ops->rx()` 流入 rate_ctl。两者在 rate_ctl 统一入口汇聚后经 WAN NIC 发出。WAN→LAN 方向的所有流量（TCP 和非 TCP）均不经过速率控制。
+**关键：** LKL TCP 出向包和 LAN→WAN 非 TCP 包均在 WAN 出口经内核 HTB+FQ qdisc 统一速率控制。TCP 出向经 LKL netdev TX 路径进入 qdisc，非 TCP LAN→WAN 经 AF_PACKET raw socket 注入 qdisc。WAN→LAN 方向的所有流量均不经过速率控制。
 
 **注意：** WAN→LAN 方向无非TCP速率限制。若 WAN 侧收到非TCP洪泛（如UDP flood），将直接转发到 LAN 侧不设防。这一设计因速率控制目标是保护 WAN 出口带宽，LAN 侧通常为高带宽低时延网络可承受。若需要 WAN→LAN 方向防护，应在网关上游防火墙实施。
 
@@ -465,9 +450,7 @@ static inline int ipacc_netio_tx(struct ipacc_netio *nio, const void *pkt, int l
 	lkl_mutex_unlock(nio->tx_lock);
 	return ret;
 }
-/* tx_lock 锁序: 当与 rc->lock 同时持有时，rc->lock 为外层锁、tx_lock 为内层锁。
-   rate_ctl_drain 持有 rc->lock 期间调用 ipacc_netio_tx，后者内部获取 tx_lock；
-   rate_ctl_enqueue fast path 先释放 rc->lock 再调用 ipacc_netio_tx。无逆序路径，安全。 */
+/* tx_lock 保护 LAN/WAN poll 线程对物理网卡的并发 TX 访问 */
 ```
 
 #### 3.2.2 netmap 实现 (netio_netmap.c)
@@ -494,7 +477,7 @@ static int netio_netmap_poll(struct ipacc_netio *nio, int timeout_ms);
 关键实现要点：
 - `open()`: 调用 `nm_open(ifname, NULL, 0, NULL)` 打开 netmap 描述符，从 `nmd->fd` 获取 poll fd，读取 MAC 地址
 - `rx()`: 遍历 RX ring 从 `rx_cur` 开始，调用 `nm_ring_next()`，批量返回最多 `max` 个包指针
-- `tx()`: 在 TX ring 当前 slot 填入包数据，更新 `tx_cur`，调用 `ioctl(nmd->fd, NIOCTXSYNC)` 通知内核。此为低级帧写入操作，上层 MAC 重写和 rate_ctl 决策在适配层完成（见 §3.1.6 和 §3.2.4）
+- `tx()`: 在 TX ring 当前 slot 填入包数据，更新 `tx_cur`，调用 `ioctl(nmd->fd, NIOCTXSYNC)` 通知内核。此为低级帧写入操作，上层 MAC 重写在适配层完成（见 §3.1.6 和 §3.2.4）
 - `poll()`: 基于 `nmd->fd` 调用 `poll()`，等待 RX 或 TX ring 状态变化
 
 #### 3.2.3 raw socket 实现 (netio_rawsock.c)
@@ -569,35 +552,20 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 		return 0;  /* stale 分组，丢弃。返回 0 告知 LKL virtio_net TX 已完成（帧已被消费），避免 LKL 重传已无 session 的过期分组 */
 	}
 
-	/* 3. 确定以太网头大小 (是否有 VLAN) */
-	eth_hdr_len = sess->has_vlan ? 18 : 14;
-
+		/* 3. 通过 ipmac 表查找 IP→MAC 映射 */
 	/* 4. VLAN 帧重构: 原始帧无线 VLAN → 出向帧不插入 VLAN (14B 以太网头);
 	 *    原始帧有 VLAN → 需将 14B 以太网头扩展为 18B:
 	 *    在 src MAC 后插入 4 字节 VLAN tag (TPID + TCI)，payload 向后移位。
 	 *    实现方式: 在速率控制入队/直接发送前, 于临时 buffer 中构造完整帧。 */
 	if (sess->has_vlan) {
 		uint8_t vlan_frame[IPACC_MAX_FRAME];
-		/* 复制 dst MAC (6B) + src MAC (6B) */
-		memcpy(vlan_frame, sess->orig_dmac, 6);
-		memcpy(vlan_frame + 6, sess->orig_smac, 6);
-		/* 插入 VLAN tag (TPID + TCI) */
-		*(uint16_t *)(vlan_frame + 12) = htons(sess->orig_vlan_tpid);
-		*(uint16_t *)(vlan_frame + 14) = htons(sess->orig_vlan_tci);
-		/* 跳过原 14B 以太网头，复制 L3+ 数据 */
-		memcpy(vlan_frame + 16, frame + 14, frame_len - 14);
-		frame = vlan_frame;
-		frame_len += 4;
-	} else {
-		/* 无 VLAN: 直接覆写 14B 以太网头的 sMAC/dMAC */
-		memcpy(frame, sess->orig_dmac, 6);
-		memcpy(frame + 6, sess->orig_smac, 6);
 	}
 
 	/* 5. 发送: WAN → 速率控制; LAN → 直接 TX */
 	if (adp->role == NETIO_ROLE_WAN) {
-		rate_ctl_enqueue(&adp->ctx->rate_ctl, frame, frame_len,
-			RATE_CTL_CLASS_TCP, adp->ctx->wan_netio);
+		/* WAN: 通过 LKL 内核 AF_PACKET raw socket 发送，经 HTB+FQ qdisc 调度 */
+		/* 实际实现中通过 LKL netdev 的 TX 路径自动经过 qdisc */
+		ipacc_netio_tx(adp->ctx->wan_netio, frame, frame_len);
 	} else {
 		ipacc_netio_tx(adp->ctx->lan_netio, frame, frame_len);
 	}
@@ -624,8 +592,8 @@ static int adapter_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 	{
 		/* 非 TCP 帧或被端口过滤排除的 TCP 帧：直接 L2 转发，不注入 LKL */
 		if (adp->role == NETIO_ROLE_LAN) {
-			if (rate_ctl_enqueue(&adp->ctx->rate_ctl, pkt, len_val,
-				    RATE_CTL_CLASS_NON_TCP, adp->ctx->wan_netio) == 0)
+			/* 非 TCP LAN→WAN: 通过 AF_PACKET raw socket 发送，经内核 qdisc 调度 */
+			if (sendto(ctx->wan_raw_sock, pkt, len_val, 0, ...) >= 0)
 				adp->ctx->stats.bytes_non_tcp_lan2wan += len_val;
 		} else {
 			if (ipacc_netio_tx(adp->ctx->lan_netio, pkt, len_val) >= 0)
@@ -641,8 +609,10 @@ static int adapter_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 
 		/* 仅 SYN 帧存储 MAC 到 pending 表，非 SYN 帧跳过 */
 		if (info.is_syn) {
-			int ret = mac_pending_store(&adp->ctx->mac_pending, &info.tuple,
-				info.smac, info.dmac, info.has_vlan, info.vlan_tpid, info.vlan_tci);
+			ipmac_update(&adp->ctx->ipmac, info.tuple.src_ip, info.smac,
+				info.tuple.dst_ip, info.dmac, info.has_vlan,
+				info.vlan_tpid, info.vlan_tci);
+			int ret = mac_pending_store(&adp->ctx->mac_pending, &info.tuple);
 			if (ret < 0) {
 				/* MAC pending 表满或重复条目更新失败，无法为后续
 				 * session 建立提供 L2 信息。丢弃此 SYN，避免创建
@@ -809,9 +779,9 @@ classify_packet(frame, len, &info):
 
 **LAN→WAN 方向（在 LAN netio `ops->rx()` 中）：**
 
-非 TCP 帧经 `classify_packet()` 分类后，直接进入速率控制队列：
+非 TCP 帧经 `classify_packet()` 分类后，通过 AF_PACKET raw socket 发送，经内核 HTB+FQ qdisc 调度：
 ```c
-rate_ctl_enqueue(&ctx->rate_ctl, frame, len, RATE_CTL_CLASS_NON_TCP, ctx->wan_netio);
+lkl_sys_sendto(ctx->wan_raw_sock, frame, len, 0, ...);
 ```
 
 **WAN→LAN 方向（在 WAN netio `ops->rx()` 中）：**
@@ -936,7 +906,63 @@ long sys_tcp_hook_unregister(int ifindex, int hook_type)
 
 ---
 
-### 3.6 LKL 代理核心 (lkl_proxy.c / lkl_proxy.h)
+### 3.5b IP-MAC 映射表 (ipmac.c / ipmac.h)
+
+#### 3.5b.1 接口
+
+```c
+/* ipmac.h */
+
+#define IPMAC_CACHE_SIZE    8
+#define IPMAC_HASH_BUCKETS  256
+
+struct ipmac_entry {
+	struct hlist_node hnode;
+	uint32_t          ip;         /* network byte order */
+	uint8_t           mac[6];
+	int               has_vlan;
+	uint16_t          vlan_tpid;
+	uint16_t          vlan_tci;
+};
+
+struct ipmac_cache {
+	struct ipmac_entry *e[IPMAC_CACHE_SIZE];
+	uint8_t             ref[IPMAC_CACHE_SIZE];
+	int                 clock_hand;
+};
+
+struct ipmac_table {
+	struct hlist_head   buckets[IPMAC_HASH_BUCKETS];
+	struct ipmac_cache  cache;
+	int                 count;
+};
+
+void ipmac_table_init(struct ipmac_table *tbl);
+void ipmac_table_destroy(struct ipmac_table *tbl);
+
+/* RX: 更新 IP→MAC 映射（TCP SYN 到达时调用） */
+void ipmac_update(struct ipmac_table *tbl, uint32_t src_ip, const uint8_t *smac,
+                  uint32_t dst_ip, const uint8_t *dmac,
+                  int has_vlan, uint16_t vlan_tpid, uint16_t vlan_tci);
+
+/* TX: 查找 IP→MAC（出向帧发送时调用） */
+int  ipmac_lookup(struct ipmac_table *tbl, uint32_t ip, uint8_t *mac,
+                  int *has_vlan, uint16_t *vlan_tpid, uint16_t *vlan_tci);
+```
+
+#### 3.5b.2 设计要点
+
+**无锁设计：** ipmac 表中的条目只增不删，仅原地更新。使用 `__sync_synchronize()` 全内存屏障保证弱序 CPU（ARM）安全。`ipmac_update()` 和 `ipmac_lookup()` 均无需加锁，适合在 hot path 上调用。
+
+**Hash 函数：** `(ip * 0x9e370001U) >> 24` 将 IP 地址映射到 256 个桶。乘法散列确保相邻 IP 分散到不同桶。
+
+**CLOCK cache：** 8 槽位 CLOCK 替换算法。查找时先扫描 cache（8 次整数比较），命中则返回；未命中则回退到 hash 桶链表遍历。cache 使用引用位 (`ref[]`) 和时钟指针 (`clock_hand`) 实现近似 LRU 替换。
+
+**与 session 的关系：** 出向帧发送时，`adapter_tx()` 先通过 `ipmac_lookup()` 获取目的 IP 对应的 MAC 地址，重写以太网帧头。session 不再存储 MAC/VLAN 字段，所有 L2 信息通过 ipmac 表获取。
+
+**与 MAC Pending Table 的关系：** MAC Pending Table 暂存 SYN 帧的五元组（不含 MAC），用于 accept 时匹配确认连接信息。IP→MAC 映射则由 ipmac 表独立维护，两者职责分离。
+
+### 3.6 LKL 代理核心 (proxy.c / proxy.h)
 
 #### 3.6.1 接口
 
@@ -1211,11 +1237,9 @@ static int proxy_accept(struct ipacc_ctx *ctx, int listen_fd, int role)
 			.src_port = sess->orig_src_port, .dst_port = sess->orig_dst_port,
 				.protocol = IPPROTO_TCP,
 		};
-		if (mac_pending_lookup(&ctx->mac_pending, &tuple,
-		                       sess->orig_smac, sess->orig_dmac,
-		                       &sess->has_vlan, &sess->orig_vlan_tpid, &sess->orig_vlan_tci) < 0) {
-			/* MAC 信息已过期 (pending 表超时 5s 清理)，
-			 * 无法获知原始 L2 头，出向帧 MAC 地址为零将被丢弃。 */
+		if (mac_pending_lookup(&ctx->mac_pending, &tuple) < 0) {
+			/* 五元组已过期 (pending 表超时 5s 清理)，
+			 * 无法确认原始连接信息。 */
 			ipacc_log(L_WARN, "MAC pending entry expired for session, closing");
 			/* session_free 会 close lan_fd/wan_fd，无需再次 lkl_sys_close */
 			session_free(&ctx->sessions, sess);
@@ -1555,8 +1579,8 @@ void lkl_proxy_shutdown(struct ipacc_ctx *ctx)
 /* session.h */
 
 /* 缓冲区上限：2×BDP 的上下界 (见 session_alloc 中 BDP 计算) */
-#define SESS_BUF_MIN       (64 * 1024)     /* 64KB 下限 */
-#define SESS_BUF_MAX       (32 * 1024 * 1024)  /* 32MB 上限 */
+#define SESS_BUF_MIN       (64 * 1024)          /* 64KB 下限 */
+#define SESS_BUF_MAX       (256ULL * 1024 * 1024)  /* 256MB 上限 */
 
 /* BDP 计算: (bandwidth_bps × rtt_ms) / (8 × 1000) = bandwidth_bps × rtt_ms / 8000
    乘法优先避免 bandwidth_bps/8 整数截断误差。全项目统一使用此宏。 */
@@ -1603,12 +1627,7 @@ struct ipacc_session {
 	uint16_t          orig_src_port;
 	uint16_t          orig_dst_port;
 
-	/* L2 信息（从首帧记录） */
-	uint8_t           orig_smac[6];
-	uint8_t           orig_dmac[6];
-	int               has_vlan;           /* 原始帧是否有 VLAN 标签 */
-	uint16_t          orig_vlan_tpid;     /* 原始 VLAN TPID (0x8100/0x88a8) */
-	uint16_t          orig_vlan_tci;      /* 原始 VLAN TCI (PCP+DEI+VID) */
+	/* L2 信息通过 ipmac 表查找获取，不再存储在 session 中 */
 
 	/* 时间戳 */
 	uint64_t          create_time;      /* session 创建时间 (ms) */
@@ -1654,11 +1673,6 @@ struct mac_pending_entry {
 	uint32_t          dst_ip;
 	uint16_t          src_port;
 	uint16_t          dst_port;
-	uint8_t           smac[6];
-	uint8_t           dmac[6];
-	int               has_vlan;        /* 是否有 VLAN 标签 */
-	uint16_t          vlan_tpid;       /* VLAN TPID (0x8100/0x88a8) */
-	uint16_t          vlan_tci;        /* VLAN TCI */
 	uint64_t          timestamp;       /* 创建时间 (ms) */
 	int               used;
 };
@@ -1672,15 +1686,12 @@ struct mac_pending_table {
 /* MAC pending 表操作 */
 void mac_pending_init(struct mac_pending_table *tbl);
 int  mac_pending_store(struct mac_pending_table *tbl,
-                       const struct five_tuple *tuple,
-                       const uint8_t *smac, const uint8_t *dmac,
-                       int has_vlan, uint16_t vlan_tpid, uint16_t vlan_tci);
+                       const struct five_tuple *tuple);
 int  mac_pending_lookup(struct mac_pending_table *tbl,
-                        const struct five_tuple *tuple,
-                        uint8_t *smac, uint8_t *dmac,
-                        int *has_vlan, uint16_t *vlan_tpid, uint16_t *vlan_tci);
+                        const struct five_tuple *tuple);
 void mac_pending_remove(struct mac_pending_table *tbl,
                         const struct five_tuple *tuple);
+void mac_pending_destroy(struct mac_pending_table *tbl);
 void mac_pending_timeout(struct mac_pending_table *tbl, uint64_t now);
 ```
 
@@ -1715,7 +1726,7 @@ void session_registry_init(struct session_registry *reg, int max_sessions);
 void session_registry_destroy(struct session_registry *reg);
 
 /* Session 分配/释放 */
-struct ipacc_session *session_alloc(struct session_registry *reg, struct rate_ctl_cfg *rate_cfg);
+struct ipacc_session *session_alloc(struct session_registry *reg, const struct ipacc_cfg_qdisc *qdisc);
 void session_free(struct session_registry *reg, struct ipacc_session *sess);
 
 /* Session 查找 */
@@ -1730,24 +1741,6 @@ void session_hash_remove(struct session_registry *reg, struct ipacc_session *ses
 
 /* Session 五元组 hash 表 (用于 O(1) 查找，每个出向分组必查) */
 #define SESS_HASH_BUCKETS   4096
-#define SESS_CACHE_ENTRIES  3
-
-struct sess_hash_table {
-	struct hlist_head  buckets[SESS_HASH_BUCKETS];
-	/* 小容量 LRU cache 加速热点流 */
-	struct {
-		struct ipacc_session *sess;
-		uint32_t              src_ip, dst_ip;
-		uint16_t              src_port, dst_port;
-		int                   lru_age;
-	} cache[SESS_CACHE_ENTRIES];
-};
-
-static inline uint32_t sess_hash(uint32_t src_ip, uint32_t dst_ip,
-                                  uint16_t src_port, uint16_t dst_port)
-{
-	/* 对称 hash: (A,B) 和 (B,A) 映射到同一 bucket，
-	   确保前向和反向分组的 MAC 重写均能查找到 session */
 	return (src_ip ^ dst_ip ^ (uint32_t)(src_port ^ dst_port))
 	       % SESS_HASH_BUCKETS;
 }
@@ -1774,8 +1767,8 @@ void session_epoll_mod(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 1. `lkl_mutex_lock(reg->lock)`
 2. 若 `reg->count >= reg->max_sessions`，解锁返回 NULL
 3. 分配 `struct ipacc_session`，memset 为 0
-4. 计算 BDP = `BDP_BYTES(rate_cfg->wan_bandwidth_bps, rate_cfg->wan_rtt_ms)`（见 §3.7.1 宏定义，乘法优先避免 `bandwidth_bps/8` 整数截断误差）
-5. 确定缓冲区上限：若 `cfg->tcp.sess_buf_max_mb > 0`，使用 `cfg->tcp.sess_buf_max_mb * 1024 * 1024`；否则自动取 `SESS_BUF_MAX`（32MB）。缓冲区大小 = `(int)clamp_u64(2ULL * BDP, SESS_BUF_MIN, sess_buf_cap)`。使用 `uint64_t` 中间类型避免大 BDP 值（如 1Gbps×1600ms）的整数溢出
+4. 计算 BDP = `BDP_BYTES(qdisc->wan_bandwidth_bps, qdisc->wan_rtt_ms)`（见 §3.7.1 宏定义，乘法优先避免 `bandwidth_bps/8` 整数截断误差）
+5. 确定缓冲区大小 = `(int)clamp_u64(2ULL * BDP, SESS_BUF_MIN, SESS_BUF_MAX)`。SESS_BUF_MIN=64KB, SESS_BUF_MAX=256MB。使用 `uint64_t` 中间类型避免大 BDP 值（如 1Gbps×1600ms）的整数溢出
 6. 一次性分配双向缓冲（`sess->buf[0].data`, `sess->buf[1].data`），各分配缓冲区大小字节
    注意：缓冲区按整条 WAN 链路的全带宽 BDP 计算，而非按 session 均分带宽计算。
    这是有意为之的简化——在高并发时，TCP 拥塞控制自然会将实际占用压低，
@@ -1789,15 +1782,14 @@ void session_epoll_mod(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 
 **session_lookup_by_tuple()（hot path，每个出向分组的 MAC 头重写必查）**：
 
-并发模型：此函数由 LAN/WAN poll 线程在 TX 路径调用（hot path），与 main 线程的 hash 表修改操作（`session_hash_insert`、`session_free` 中的 `hlist_del`）并发执行。由于本函数会写入 cache（`lru_age` 更新、entry 替换），不能使用读锁（多 reader 并发写 cache 为数据竞争）；因此统一使用互斥锁。仅 2 个 poll 线程竞争，开销可接受。`session_registry.lock` 实现为 `struct lkl_mutex`（互斥锁），而非 rwlock。
+并发模型：此函数由 LAN/WAN poll 线程在 TX 路径调用（hot path），与 main 线程的 hash 表修改操作（`session_hash_insert`、`session_free` 中的 `hlist_del`）并发执行。统一使用互斥锁保护。仅 2 个 poll 线程竞争，开销可接受。`session_registry.lock` 实现为 `struct lkl_mutex`（互斥锁）。
 
 实现步骤：
 1. `lkl_mutex_lock(reg->lock)`
-2. 先在 cache 中查（遍历 SESS_CACHE_ENTRIES，比对五元组）。遍历时对所有有效 entry 的 `lru_age++`（饱和加法，防止溢出回绕）。命中：将该 entry 的 `lru_age` 重置为 0，然后 `lkl_mutex_unlock(reg->lock)` 返回 session
-3. cache 未命中则查 hash 表: `hlist_for_each_entry(sess, &reg->hash.buckets[hash(tuple)], hnode)`。若正向(orig_src→orig_dst)未命中，再以反向元组(orig_dst→orig_src)查同一 bucket（hash 对称保证），遍历链表比对五元组，命中则返回
-4. 命中后将此条目插入 cache：找到 `lru_age` 最大的 cache entry（或首个空闲 entry），覆盖其内容并设 `lru_age = 0`，返回 session
-5. 双向均未命中则不更新 cache，可能为 stale 包
-6. `lkl_mutex_unlock(reg->lock)`
+2. 查 hash 表: `hlist_for_each_entry(sess, &reg->hash.buckets[hash(tuple)], hnode)`。若正向(orig_src→orig_dst)未命中，再以反向元组(orig_dst→orig_src)查同一 bucket（hash 对称保证），遍历链表比对五元组
+3. 命中则 `lkl_mutex_unlock(reg->lock)` 返回 session
+4. 双向均未命中则返回 NULL（可能为 stale 包）
+5. `lkl_mutex_unlock(reg->lock)`
 
 **session_hash_insert()**：
 1. `lkl_mutex_lock(reg->lock)`
@@ -1830,10 +1822,7 @@ void session_epoll_mod(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 	2. `if (!hlist_unhashed(&sess->hnode)) hlist_del(&sess->hnode)` (防止未插入 hash 表时崩溃；
 		   session_free 已持有 reg->lock，可直接操作 hlist，无需通过 session_hash_remove)
 	3. `list_del(&sess->list)`
-	4. 从 cache 中清除（遍历 3 entry，匹配则置 NULL）
-	   必须在 mutex 持有期间完成，确保 session_lookup_by_tuple()
-	   的 mutex 保护下不会命中已释放的 session 指针。
-	5. `reg->count--`
+	4. `reg->count--`
 	6. `lkl_mutex_unlock(reg->lock)`
 	7. close lan_fd, wan_fd（如 > 0）
 	8. 释放缓冲区
@@ -1859,550 +1848,175 @@ void session_epoll_mod(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 
 ---
 
-### 3.8 WAN 速率控制模块 (rate_ctl.c / rate_ctl.h)
+### 3.8 WAN 速率控制（内核侧 HTB+FQ qdisc）(main.c qdisc_setup)
 
-#### 3.8.1 数据结构
+#### 3.8.1 概述
 
-```c
-/* rate_ctl.h */
+WAN 出口速率控制已从 userspace rate_ctl 模块迁移至 LKL 内核侧 HTB+FQ qdisc。此设计消除了 userspace 速率控制的线程间通信开销（无需 LAN/WAN poll 线程与主线程之间的入队/出队操作），由内核统一调度所有出口流量。
 
-/* 速率控制流量类别 */
-#define RATE_CTL_CLASS_TCP      0
-#define RATE_CTL_CLASS_NON_TCP  1
-#define RATE_CTL_CLASS_NUM      2
-#define RATE_CTL_DROP          -2   /* RED 丢包返回码 */
+#### 3.8.2 HTB 层次结构
 
-/* 发送队列条目 */
-struct rate_ctl_entry {
-	void       *data;
-	int         len;
-	int         class;        /* RATE_CTL_CLASS_TCP / RATE_CTL_CLASS_NON_TCP */
-	uint64_t    timestamp;    /* 入队时间 */
-};
-
-/* 令牌桶 */
-struct token_bucket {
-	uint64_t    tokens;         /* 当前令牌数 (bytes) */
-	uint64_t    rate;           /* 填充速率 (bytes/sec) */
-	uint64_t    burst;          /* 最大突发 (bytes)，= rate * burst_factor */
-	uint64_t    last_update;    /* 上次更新令牌的时间戳 (ms) */
-};
-
-/* RED 状态 */
-struct red_state {
-	uint64_t    min_th;         /* 最小阈值 (bytes) */
-	uint64_t    max_th;         /* 最大阈值 (bytes) */
-	double      max_p;          /* 最大丢包概率 (0.0 ~ 1.0) */
-	double      avg_qlen;       /* EWMA 平均队列长度 (bytes) */
-	double      w_q;            /* EWMA 权重 (典型值 0.002) */
-	uint64_t    last_q_update;  /* 上次 avg_qlen 更新时间 (ms)，用于空闲衰减 */
-		unsigned short rand_seed[3]; /* nrand48 种子，避免全局 rand() 锁竞争 */
-	uint64_t    drop_count;     /* RED 丢包计数 */
-	uint64_t    total_enqueued;  /* 总入队包数 */
-};
-
-/* 速率控制主结构 */
-struct rate_ctl {
-	struct token_bucket  tb;
-	struct red_state     red;
-
-	/* 输出队列 (环形缓冲区，按字节计容量) */
-	struct rate_ctl_entry  *queue;       /* 环形缓冲区 */
-	int                    q_head;       /* 出队位置 (环形索引) */
-	int                    q_tail;       /* 入队位置 (环形索引) */
-	int                    q_count;      /* 当前队列条目数 (用于队列满判断) */
-	int                    q_bytes;      /* 当前队列占用 (bytes) */
-	int                    q_capacity;   /* 最大队列容量 (entries) */
-	int                    q_bytes_max;  /* 最大队列容量 (bytes) = BDP * pct */
-
-	/* TCP 优先调度 */
-	int                    tcp_priority;     /* 0/1 */
-	double                 min_non_tcp_ratio; /* 0.0 ~ 1.0, 如 0.1 = 10% */
-	uint64_t               bytes_sent[2];    /* 各 class 已发字节数 (用于比例计算) */
-
-	/* 并发保护: rate_ctl 被以下线程并发访问:
-	   LAN poll 线程 (enqueue 非TCP)、WAN poll 线程 (enqueue TCP)、主线程 (drain) */
-	struct lkl_mutex      *lock;
-
-	/* 统计 */
-	struct rate_ctl_stats  stats;
-};
-
-struct rate_ctl_stats {
-	uint64_t  bytes_sent_total;
-	uint64_t  pkts_sent_total;
-	uint64_t  bytes_sent_tcp;
-	uint64_t  pkts_sent_tcp;
-	uint64_t  bytes_dropped;      /* RED 丢包字节 */
-	uint64_t  pkts_dropped;       /* RED 丢包计数 */
-	uint64_t  bytes_queued_max;    /* 队列峰值占用 */
-};
+```
+root qdisc (1:0)          htb  default 1:20
+  class 1:1               htb  rate=100% ceil=100%        (inner aggregator)
+    class 1:10 (TCP)      htb  rate=(100-N)% ceil=100% prio 1  -> FQ  (1:a)
+    class 1:20 (non-TCP)  htb  rate=N%       ceil=100% prio 2  -> FQ  (1:14)
 ```
 
-#### 3.8.2 函数接口
+N = `max_non_tcp_pct`（默认 10%）。
+
+#### 3.8.3 流量分类
+
+使用 `cls_flower` 过滤器匹配 IP 协议号 6（TCP），将 TCP 流量导向 TCP class 1:10。未匹配的流量进入 default non-TCP class 1:20。
+
+#### 3.8.4 配置参数
+
+| 参数 | 来源 | 说明 |
+|------|------|------|
+| wan_bandwidth_bps | config | WAN 带宽 (bits/sec)，用于计算 HTB rate |
+| pacing_burst | config (默认 128KB) | HTB burst 参数 |
+| max_non_tcp_pct | config (默认 10) | 非 TCP 最小带宽保证百分比 |
+
+#### 3.8.5 非 TCP 流量注入
+
+LAN→WAN 方向的非 TCP 流量通过 LKL 内的 AF_PACKET raw socket (`ctx->wan_raw_sock`) 发送。该 socket 绑定到 WAN 接口，发送时自动经过 WAN 接口上的 HTB qdisc 调度。
 
 ```c
-int  rate_ctl_init(struct rate_ctl *rc, const struct rate_ctl_cfg *cfg);
-void rate_ctl_destroy(struct rate_ctl *rc);
-
-/* 入队：将分组加入速率控制队列 (调用者负责数据生命周期) */
-int  rate_ctl_enqueue(struct rate_ctl *rc, void *pkt, int len, int class, struct ipacc_netio *wan_nio);
-
-/* 出队：从队列取出分组并通过 netio 发出 (由主循环驱动) */
-int  rate_ctl_drain(struct rate_ctl *rc, struct ipacc_netio *wan_nio);
-
-/* 运行时更新参数 */
-void rate_ctl_update(struct rate_ctl *rc, const struct rate_ctl_cfg *cfg);
+/* main.c ipacc_init() 中创建 */
+ctx->wan_raw_sock = lkl_sys_socket(LKL_AF_PACKET, LKL_SOCK_RAW, htons(LKL_ETH_P_ALL));
+/* 绑定到 WAN 接口 */
+struct lkl_sockaddr_ll sll = { .sll_ifindex = wan_ifindex, .sll_protocol = htons(LKL_ETH_P_ALL) };
+lkl_sys_bind(ctx->wan_raw_sock, ...);
 ```
 
-#### 3.8.3 配置结构
+#### 3.8.6 qdisc_setup() 实现
 
 ```c
-struct rate_ctl_cfg {
-	uint64_t  wan_bandwidth_bps;      /* WAN 带宽 (bits/sec) */
-	int       wan_rtt_ms;             /* WAN RTT (ms) 用于阈值换算 */
-	double    red_min_th_pct;         /* RED 最小阈值 (WAN 带宽百分比, 0~100) */
-	double    red_max_th_pct;         /* RED 最大阈值 (WAN 带宽百分比, 0~100) */
-	double    red_max_p;              /* RED 最大丢包概率 (0.0~1.0) */
-	double    red_w_q;                /* EWMA 权重 (0.001~0.01) */
-	int       tcp_priority;           /* TCP 优先发送开关 (0/1) */
-	double    min_non_tcp_ratio;      /* 最小非TCP带宽占比 (0.0~1.0) */
-	int       burst_factor;           /* 突发因子 (如 2 = 2x rate) */
-};
-```
-
-#### 3.8.4 初始化
-
-```c
-int rate_ctl_init(struct rate_ctl *rc, const struct rate_ctl_cfg *cfg)
+/* main.c */
+static void qdisc_setup(struct ipacc_ctx *ctx)
 {
-	memset(rc, 0, sizeof(*rc));
+    int ifindex = lkl_netdev_get_ifindex(ctx->wan_nd_id);
+    uint64_t wan_bps = ctx->cfg.qdisc.wan_bandwidth_bps;
+    int burst = ctx->cfg.qdisc.pacing_burst;     /* 默认 128KB */
+    int non_tcp_pct = ctx->cfg.qdisc.max_non_tcp_pct;  /* 默认 10 */
 
-	/* 令牌桶 */
-	rc->tb.rate = cfg->wan_bandwidth_bps / 8;    /* bytes/sec */
-	rc->tb.burst = rc->tb.rate * cfg->burst_factor;
-	rc->tb.tokens = rc->tb.burst;  /* 初始满桶 */
-	rc->tb.last_update = lkl_host_ops.time();
+    uint64_t tcp_rate = wan_bps * (100 - non_tcp_pct) / 100;
+    uint64_t non_tcp_rate = wan_bps * non_tcp_pct / 100;
+    int non_tcp_burst = max(burst * non_tcp_pct / 100, MIN_NON_TCP_BURST);
+    int tcp_burst = max(burst * (100 - non_tcp_pct) / 100, MIN_NON_TCP_BURST);
 
-	/* RED: 带宽百分比→字节阈值换算 (BDP = bandwidth_bps × RTT_sec / 8) */
-	uint64_t bdp = BDP_BYTES(cfg->wan_bandwidth_bps, cfg->wan_rtt_ms);
-	rc->red.min_th = bdp * cfg->red_min_th_pct / 100.0;
-	rc->red.max_th = bdp * cfg->red_max_th_pct / 100.0;
-	rc->red.max_p = cfg->red_max_p;
-	rc->red.w_q = cfg->red_w_q;
-	rc->red.avg_qlen = 0;
-	rc->red.last_q_update = lkl_host_ops.time();
-	rc->red.rand_seed[0] = (unsigned short)(lkl_host_ops.time() & 0xFFFF);
-	rc->red.rand_seed[1] = (unsigned short)((lkl_host_ops.time() >> 16) & 0xFFFF);
-	rc->red.rand_seed[2] = (unsigned short)(((uint64_t)rc ^ (lkl_host_ops.time() >> 32)) & 0xFFFF);
-	/* 以上为 nrand48 种子，混合了时间戳低 48 位和指针地址，提供 48-bit 熵 */
-
-	/* 调度 */
-	rc->tcp_priority = cfg->tcp_priority;
-	rc->min_non_tcp_ratio = cfg->min_non_tcp_ratio;
-
-		/* 队列: 固定容量 2048 entries (无动态扩容，v1.0 简化设计)。
-		 * 队列满时触发 tail drop (§3.8.5 步骤 4)，而非动态扩容。
-		 * 2048 entries 在 100Mbps 链路上可缓冲约 164ms 的满速流量
-		 * (每帧 1500B → ~8333 pps → 2048 entries ≈ 246ms)，足够覆盖延迟尖峰。
-		 * 若长时间拥塞导致持续队列溢出，属 RED 预期行为——丢包信号反馈给 TCP 发送方降速。 */
-	rc->q_capacity = 2048;
-	/* q_bytes_max: BDP * max_th_pct 至少 128KB */
-	rc->q_bytes_max = (int)(bdp * cfg->red_max_th_pct / 100.0);
-	if (rc->q_bytes_max < 128 * 1024)
-		rc->q_bytes_max = 128 * 1024;
-	rc->queue = calloc(rc->q_capacity, sizeof(struct rate_ctl_entry));
-
-	/* 并发锁 */
-	rc->lock = lkl_mutex_alloc();
-	if (!rc->lock) {
-		free(rc->queue);
-		return -1;
-	}
-
-	return rc->queue ? 0 : -1;
+    /* 1. root HTB qdisc */
+    lkl_htb_root_add(ifindex, nontcp_handle);
+    /* 2. inner class at 100% */
+    lkl_htb_class_add(ifindex, root_handle, inner_handle, wan_bps, wan_bps, burst, burst, 0);
+    /* 3. TCP leaf class */
+    lkl_htb_class_add(ifindex, inner_handle, tcp_handle, tcp_rate, wan_bps, tcp_burst, burst, 1);
+    /* 4. non-TCP leaf class */
+    lkl_htb_class_add(ifindex, inner_handle, nontcp_handle, non_tcp_rate, wan_bps, non_tcp_burst, burst, 2);
+    /* 5. FQ on TCP class */
+    lkl_qdisc_add(ifindex, "1:a", "fq");
+    /* 6. FQ on non-TCP class */
+    lkl_qdisc_add(ifindex, "1:14", "fq");
+    /* 7. cls_flower: ip_proto==6 -> TCP class */
+    lkl_flower_filter_add(ifindex, root_handle, tcp_handle, 6);
 }
 ```
 
-#### 3.8.5 Token Bucket + RED 入队算法
+#### 3.8.7 BDP 派生 sysctl 参数
 
-```c
-int rate_ctl_enqueue(struct rate_ctl *rc, void *pkt, int len, int class, struct ipacc_netio *wan_nio)
-{
-	uint64_t now = lkl_host_ops.time();
+`ipacc_init()` 中根据 BDP 自动调整以下 LKL 内核参数：
 
-	lkl_mutex_lock(rc->lock);
-
-	/* 1. 更新令牌桶 */
-	rate_ctl_token_update_locked(rc, now);
-
-	/* 2. 若令牌足够且队列为空 → 直接发送 (fast path) */
-	if (rc->tb.tokens >= (uint64_t)len && rc->q_count == 0) {
-		rc->tb.tokens -= len;
-		rc->tb.last_update = now;
-		rc->stats.bytes_sent_total += len;
-		rc->stats.pkts_sent_total++;
-		rc->bytes_sent[class] += len;
-		if (class == RATE_CTL_CLASS_TCP) {
-			rc->stats.bytes_sent_tcp += len;
-			rc->stats.pkts_sent_tcp++;
-		}
-		lkl_mutex_unlock(rc->lock);
-		int tx_ret = ipacc_netio_tx(wan_nio, pkt, len);
-		if (tx_ret < 0) {
-			/* TX 失败：归还令牌并回滚统计 */
-			lkl_mutex_lock(rc->lock);
-			rc->tb.tokens += len;
-			rc->stats.bytes_sent_total -= len;
-			rc->stats.pkts_sent_total--;
-			rc->bytes_sent[class] -= len;
-			if (class == RATE_CTL_CLASS_TCP) {
-				rc->stats.bytes_sent_tcp -= len;
-				rc->stats.pkts_sent_tcp--;
-			}
-			lkl_mutex_unlock(rc->lock);
-			return -1;
-		}
-		return 0;  /* 成功: 与慢速路径 (入队) 返回一致，便于调用者判断 */
-	}
-
-		/* 3. RED 空闲衰减：w_q 为 per-packet-arrival 权重 (典型值 0.002)，
-		 *    需将空闲时间换算为等效分组数 m，再应用衰减。
-		 *    m = idle_sec × link_rate_bytes_per_sec / mean_pkt_size (取 1000 字节)。
-		 *    avg_qlen *= (1-w_q)^m ≈ exp(-w_q × m)  (w_q 较小时近似成立) */
-		uint64_t idle_ms = now - rc->red.last_q_update;
-		if (idle_ms > 0) {
-			double idle_pkts = (double)idle_ms * (double)rc->tb.rate / (1000.0 * 1000.0);
-			rc->red.avg_qlen *= exp(-rc->red.w_q * idle_pkts);
-			if (rc->red.avg_qlen < 1.0)
-				rc->red.avg_qlen = 0.0;
-		}
-	rc->red.last_q_update = now;
-
-	/* 4. 队列满判定: 字节超限 或 条目超限 任一触发 tail drop */
-	if (rc->q_bytes + len > rc->q_bytes_max || rc->q_count >= rc->q_capacity) {
-		rc->stats.bytes_dropped += len;
-		rc->stats.pkts_dropped++;
-		rc->red.drop_count++;
-		lkl_mutex_unlock(rc->lock);
-		return -1;
-	}
-
-	/* 5. RED EWMA 更新: 以新队列长度更新平均队列长度 */
-	rc->red.avg_qlen = (1.0 - rc->red.w_q) * rc->red.avg_qlen + rc->red.w_q * (double)(rc->q_bytes + len);
-
-	/* 6. RED 概率丢包判定 */
-	if (rc->red.avg_qlen >= rc->red.max_th) {
-		/* 平均队列超过 max_th → 强制丢包 */
-		rc->stats.bytes_dropped += len;
-		rc->stats.pkts_dropped++;
-		rc->red.drop_count++;
-		lkl_mutex_unlock(rc->lock);
-		return -1;
-	} else if (rc->red.avg_qlen > rc->red.min_th) {
-		/* min_th < avg_qlen < max_th → 概率丢包，概率随 avg_qlen 线性增长 */
-		double drop_prob = rc->red.max_p *
-			(rc->red.avg_qlen - rc->red.min_th) /
-			(rc->red.max_th - rc->red.min_th);
-		if (drop_prob > 0.0 &&
-		    (double)nrand48(rc->red.rand_seed) / 2147483647.0 < drop_prob)  /* nrand48 返回非负 31-bit */ {
-			rc->stats.bytes_dropped += len;
-			rc->stats.pkts_dropped++;
-			rc->red.drop_count++;
-			lkl_mutex_unlock(rc->lock);
-			return -1;
-		}
-	}
-
-	/* 7. 入队 (未被 RED 丢弃)。
-	 * 注：当前每入队一个分组即 malloc(len)，在锁持有期间执行。
-	 * 高速丢包场景下 malloc/free 压力较高。可选优化方案（v1.1）：
-	 *   - 预分配内存池 (固定大小 chunks)，减少 malloc/free 抖动
-	 *   - 或使用 per-thread 的 ptr ring，直接传递 netio 缓冲区的引用
-	 * v1.0 中 malloc 开销可接受，因慢速路径仅在令牌不足时触发，
-	 * fast path（令牌充足+队列空）直接 ipacc_netio_tx 无分配。 */
-	rc->red.total_enqueued++;
-	rc->queue[rc->q_tail] = (struct rate_ctl_entry){
-		.data = malloc(len), .len = len, .class = class,
-		.timestamp = now,
-	};
-	memcpy(rc->queue[rc->q_tail].data, pkt, len);
-	rc->q_tail = (rc->q_tail + 1) % rc->q_capacity;
-	rc->q_count++;
-	rc->q_bytes += len;
-
-	if (rc->q_bytes > rc->stats.bytes_queued_max)
-		rc->stats.bytes_queued_max = rc->q_bytes;
-
-	lkl_mutex_unlock(rc->lock);
-	return 0;
-}
-```
-
-**并发说明：** `rate_ctl_enqueue()` 由 LAN poll 线程（非TCP 入队）和 WAN poll 线程（TCP 入队）调用，`rate_ctl_drain()` 由主线程调用。所有对 `struct rate_ctl` 的读写均在 `rc->lock` 保护下完成。`rate_ctl_token_update_locked()` 是内部函数，假定调用者已持有锁。
-
-**nrand48 说明：** `nrand48()` 使用 `struct red_state` 中的 thread-local seed（`rand_seed`，`unsigned short[3]`），避免 `rand()` 的全局锁竞争。seed 在 `rate_ctl_init()` 中由时间戳和指针异或初始化。`nrand48` 返回范围 [0, 2^31)，归一化时除以 2147483647.0。
-
-#### 3.8.6 令牌更新
-
-```c
-/* 注意：本文档所有时间戳统一使用毫秒。
- * lkl_host_ops.time() 实际返回纳秒，使用时需除以 1,000,000。
- * 文档中简写为 lkl_host_ops.time()，实现时通过 ipacc_time_ms() 包装。
- *
- * static inline uint64_t ipacc_time_ms(void) {
- *     return lkl_host_ops.time() / 1000000ULL;
- * }
- */
-
-/* 内部函数：调用者必须持有 rc->lock */
-static void rate_ctl_token_update_locked(struct rate_ctl *rc, uint64_t now)
-{
-	uint64_t elapsed_ms = now - rc->tb.last_update;
-
-	if (elapsed_ms == 0)
-		return;
-
-	/* 新增令牌 = rate (bytes/sec) * elapsed (ms) / 1000。
-	 * 注意：当 elapsed_ms 较小使 rate*elapsed_ms/1000==0 时，
-	 * 本轮不更新令牌且 last_update 不推进，该段时间的令牌增量
-	 * 被累积到下一轮（时间 banking）。整数除法截断的分数部分 (<1 token)
-	 * 会在每轮舍去，但该部分对应 <rate/1000 bytes/sec，高带宽场景下可忽略。
-	 * 极低带宽 (<8Kbps) 场景可能积累显著误差，但不在 v1.0 目标范围。 */
-	uint64_t new_tokens = rc->tb.rate * elapsed_ms / 1000ULL;
-
-	if (new_tokens > 0) {
-		rc->tb.tokens += new_tokens;
-		if (rc->tb.tokens > rc->tb.burst)
-			rc->tb.tokens = rc->tb.burst;
-		rc->tb.last_update = now;
-	}
-	/* else: new_tokens == 0, 精度不足以分配整数令牌，跳过本轮更新 */
-}
-```
-
-#### 3.8.7 出队（带 TCP 优先调度）
-
-```c
-int rate_ctl_drain(struct rate_ctl *rc, struct ipacc_netio *wan_nio)
-{
-	int sent = 0;
-	uint64_t now = lkl_host_ops.time();
-
-	lkl_mutex_lock(rc->lock);
-
-	/* 更新令牌桶 */
-	rate_ctl_token_update_locked(rc, now);
-
-	while (rc->q_count > 0 && rc->tb.tokens > 0) {
-		int idx = -1;
-
-		if (rc->tcp_priority) {
-			idx = rate_ctl_pick_next_locked(rc);
-		} else {
-			idx = rc->q_head;
-		}
-
-		if (idx < 0)
-			break;
-
-		struct rate_ctl_entry *ent = &rc->queue[idx];
-		if (rc->tb.tokens < (uint64_t)ent->len)
-			break;
-
-		/* 快照 entry 字段后释放锁发送。
-		 * 锁释放期间并发 enqueue 可能绕回环覆盖此 slot，
-		 * 因此先拷贝 data/len 再解锁。 */
-		void *tx_data = ent->data;
-		int   tx_len  = ent->len;
-
-		lkl_mutex_unlock(rc->lock);
-		int ret = ipacc_netio_tx(wan_nio, tx_data, tx_len);
-		lkl_mutex_lock(rc->lock);
-		if (ret < 0)
-			break;
-
-		/* 注意：重新加锁后 ent 可能已被覆盖，
-		 * 因此以下更新使用快照值而非 ent->xxx */
-		rc->tb.tokens -= tx_len;
-
-		/* 统计 */
-		rc->stats.bytes_sent_total += tx_len;
-		rc->stats.pkts_sent_total++;
-		rc->bytes_sent[ent->class] += tx_len;
-		if (ent->class == RATE_CTL_CLASS_TCP) {
-			rc->stats.bytes_sent_tcp += tx_len;
-			rc->stats.pkts_sent_tcp++;
-		}
-
-		free(tx_data);
-		rate_ctl_dequeue_at_locked(rc, idx);
-
-		sent++;
-	}
-
-	lkl_mutex_unlock(rc->lock);
-	return sent;
-}
-```
-
-**并发：** 由主线程调用，内部获取 rc->lock 保护与 LAN/WAN poll 线程的 enqueue 操作互斥。
-
-**锁持有时间控制：** while 循环中每次发送前快照 entry 的 `data` 和 `len` 字段，释放 `rc->lock`，再调用 `ipacc_netio_tx()`。此设计避免了持有锁期间进行 I/O 操作，同时防止并发 enqueue 绕回环覆盖当前 slot 导致的数据竞态。重新加锁后使用快照值更新令牌桶和统计，不依赖 entry 指针（可能已被覆盖）。
-
-**注意：TCP 优先调度引入 FIFO 重排序。** 当 `rate_ctl_pick_next_locked` 跳过队首的非优先类分组时，`rate_ctl_dequeue_at_locked` 将这些被跳过的分组循环移位至队尾，改变其相对出队顺序。这对非 TCP 流量（如 UDP）通常无害，但如果未来在队列中混入需严格保序的流量类型，需关注此行为。当前设计仅涉及 TCP 和非 TCP 两类，前者对重排序不敏感，后者为尽力而为转发，故可接受。
-
-#### 3.8.8 TCP 优先调度选取
-
-```c
-/* 所有以 _locked 结尾的内部函数假定调用者持有 rc->lock */
-
-static int rate_ctl_pick_next_locked(struct rate_ctl *rc)
-{
-	uint64_t total_bytes = rc->bytes_sent[RATE_CTL_CLASS_TCP] +
-	                       rc->bytes_sent[RATE_CTL_CLASS_NON_TCP];
-	double non_tcp_ratio = (total_bytes > 0) ?
-		(double)rc->bytes_sent[RATE_CTL_CLASS_NON_TCP] / total_bytes : 0.0;
-
-	int count = rc->q_count;
-	int idx = rc->q_head;
-
-	/* 若非TCP比例低于最小保留 → 优先发送非TCP */
-	if (non_tcp_ratio < rc->min_non_tcp_ratio) {
-		for (int i = 0; i < count; i++, idx = (idx + 1) % rc->q_capacity) {
-			if (rc->queue[idx].class == RATE_CTL_CLASS_NON_TCP)
-				return idx;
-		}
-	}
-
-	/* 否则优先发送 TCP */
-	idx = rc->q_head;
-	for (int i = 0; i < count; i++, idx = (idx + 1) % rc->q_capacity) {
-		if (rc->queue[idx].class == RATE_CTL_CLASS_TCP)
-			return idx;
-	}
-
-	/* 无 TCP 条目，发送第一个非TCP (即队首) */
-	return (count > 0) ? (int)rc->q_head : -1;
-}
-
-/* 仅支持从队首移除，和 drain 的 FIFO/pick_next+compact 模式保持一致。
-   当 pick_next 返回非队首位置时，先 compact 该位置前方的空洞再移除。 */
-static void rate_ctl_dequeue_at_locked(struct rate_ctl *rc, int idx)
-{
-	/* 若 idx != q_head，则从 idx 往前的条目需要移动到队尾。
-	   实现: 将 [q_head, idx) 范围的条目整体移至队尾，
-	   然后推进 q_head。等价于循环移位。
-	   由于 drain 每次只移除条目，不处理 idx > q_head 的情况视为 bug。 */
-	if (idx != rc->q_head) {
-		/* 将 idx 前方各条目依次移到队尾: 逐个 dequeue/enqueue 保持顺序 */
-		int n = (idx - rc->q_head + rc->q_capacity) % rc->q_capacity;
-		for (int i = 0; i < n; i++) {
-			struct rate_ctl_entry *src = &rc->queue[rc->q_head];
-			rc->queue[rc->q_tail] = *src;
-			rc->q_tail = (rc->q_tail + 1) % rc->q_capacity;
-			memset(src, 0, sizeof(*src));
-			rc->q_head = (rc->q_head + 1) % rc->q_capacity;
-		}
-		/* 此时 idx == q_head */
-	}
-
-	/* 从队首移除 */
-	struct rate_ctl_entry *ent = &rc->queue[rc->q_head];
-	rc->q_bytes -= ent->len;
-	rc->q_count--;
-	memset(ent, 0, sizeof(*ent));
-	rc->q_head = (rc->q_head + 1) % rc->q_capacity;
-}
-```
-
-#### 3.8.9 rate_ctl_destroy 与 rate_ctl_update
-
-```c
-void rate_ctl_destroy(struct rate_ctl *rc)
-{
-	if (rc->queue) {
-		/* 释放队列中残留的条目数据 */
-		for (int i = 0; i < rc->q_capacity; i++) {
-			free(rc->queue[i].data);
-		}
-		free(rc->queue);
-		rc->queue = NULL;
-	}
-	if (rc->lock) {
-		lkl_mutex_free(rc->lock);
-		rc->lock = NULL;
-	}
-	memset(rc, 0, sizeof(*rc));
-}
-
-void rate_ctl_update(struct rate_ctl *rc, const struct rate_ctl_cfg *cfg)
-{
-	lkl_mutex_lock(rc->lock);
-
-	/* 令牌桶参数 (可能需要重置令牌) */
-	rc->tb.rate = cfg->wan_bandwidth_bps / 8;
-	rc->tb.burst = rc->tb.rate * cfg->burst_factor;
-	if (rc->tb.tokens > rc->tb.burst)
-		rc->tb.tokens = rc->tb.burst;
-
-	/* RED 参数 */
-	uint64_t bdp = BDP_BYTES(cfg->wan_bandwidth_bps, cfg->wan_rtt_ms);
-	rc->red.min_th = bdp * cfg->red_min_th_pct / 100.0;
-	rc->red.max_th = bdp * cfg->red_max_th_pct / 100.0;
-	rc->red.max_p = cfg->red_max_p;
-	rc->red.w_q = cfg->red_w_q;
-
-	rc->q_bytes_max = (int)(bdp * cfg->red_max_th_pct / 100.0);
-	if (rc->q_bytes_max < 128 * 1024)
-		rc->q_bytes_max = 128 * 1024;
-
-	/* 调度参数 */
-	rc->tcp_priority = cfg->tcp_priority;
-	rc->min_non_tcp_ratio = cfg->min_non_tcp_ratio;
-
-	lkl_mutex_unlock(rc->lock);
-}
-```
-
-**`ipacc_netio_tx` 调用模型：** `rate_ctl_drain()` 在调用 `ipacc_netio_tx()` 前释放 `rc->lock`，发送完成后重新获取。因此 `ipacc_netio_tx` 可以是阻塞操作，不会阻塞 rate_ctl 的并发访问。`rate_ctl_enqueue()` 的 fast path 同样释放 `rc->lock` 后再调用 `ipacc_netio_tx()`（持有 `nio->tx_lock` 替代）。
-
-#### 3.8.10 MAC 头重写
-
-非 TCP 转发和 rate_ctl 发出的 TCP 出向帧需重写 MAC 头。TCP 出向帧的 L2 头由 LKL 内核 virtio netdev TX 路径自动填充，内容为 LKL 生成的 MAC（不正确）。
-
-MAC 重写实际在 netio 适配层 TX 路径中完成（见 §3.1.6 `ops->tx()`），在帧进入 rate_ctl 前即已修正为 `orig_smac/orig_dmac`。`rate_ctl_drain()` 发出的是已带有正确 MAC 头的帧。非 TCP 转发帧（经 netio 适配层内联转发）本身保留原始 MAC，无需额外处理。VLAN 帧需保留原始 802.1Q/802.1ad 标签（见 D-Q4）。
-
-```
-无 VLAN 帧格式:
-[14 bytes Ethernet header]
-  [6 bytes dst MAC]  ← 填入 sess->orig_dmac
-  [6 bytes src MAC]  ← 填入 sess->orig_smac
-  [2 bytes ethertype]
-[IP header + TCP header + payload]
-
-有 VLAN 帧格式 (保留原始 VLAN 标签):
-[18 bytes Ethernet header]
-  [6 bytes dst MAC]  ← 填入 sess->orig_dmac
-  [6 bytes src MAC]  ← 填入 sess->orig_smac
-  [4 bytes VLAN tag] ← 保留原始 TPID+TCI (classify 时记录的 vlan_tpid + vlan_tci)
-[IP header + TCP header + payload]
-```
-
-VLAN 处理规则：
-- 原始帧无 VLAN → 出向帧不插入 VLAN（正常 14 字节以太网头）
-- 原始帧有 VLAN → 出向帧插入相同 VLAN 标签（18 字节以太网头），TPID 和 TCI 均保留
-- TPID 保留原则：原始帧 TPID (0x8100 for 802.1Q, 0x88a8 for 802.1ad) 原样回填，确保 QinQ 场景下内外层标签类型不变
-
-此 MAC 重写由适配层 `adapter_tx()` 在调用 `rate_ctl_enqueue()` 之前统一处理：从 iov 重组 L2 帧后，通过 `session_lookup_by_tuple()`（hash + cache）查找对应 session，重写 sMAC/dMAC 并根据 session 中记录的 `has_vlan` 标志决定是否插入 VLAN 头。经 `ipacc_netio_tx()` 发出的帧已携带正确的 L2 头，`ipacc_netio_tx()` 本身不执行 MAC 重写逻辑。
-
-**NULL 处理：** `session_lookup_by_tuple()` 在 session 已关闭（stale 分组）时返回 NULL。此情况下 `adapter_tx()` 丢弃该出向分组并递增 `ctx->stats.tx_stale_drop` 计数器。这是正常边界情况（session 在分组仍在 TX queue 中时被关闭），不应记录 WARN 日志。
+| sysctl | 计算公式 | 说明 |
+|--------|---------|------|
+| `net.core.rmem_max` | per_buf = clamp(2×BDP, 256KB, 256MB) | socket 接收缓冲区上限 |
+| `net.core.wmem_max` | per_buf | socket 发送缓冲区上限 |
+| `net.ipv4.tcp_rmem` | 4096 131072 per_buf | TCP 接收缓冲区 min/default/max |
+| `net.ipv4.tcp_wmem` | 4096 max(64K, per_buf/16) per_buf | TCP 发送缓冲区 min/default/max |
+| `net.ipv4.tcp_slow_start_after_idle` | 0 | 禁用空闲后慢启动复位 |
+| `net.ipv4.tcp_timestamps` | 1 | 启用 TCP 时间戳 |
+| `net.ipv4.tcp_sack` | 1 | 启用 SACK |
+| `net.ipv4.tcp_rto_min_us` | 2000000 (2s) | 最小 RTO |
+| `net.ipv4.tcp_init_cwnd` | clamp(BDP/(MSS×16), 10, 500) | 初始拥塞窗口 |
+| `net.ipv4.tcp_limit_output_bytes` | max(BDP, 1600) | TSQ 限制 |
+| `net.ipv4.tcp_mem` | pages×3/4, pages, pages×3/2 | TCP 内存压力/限制/高水位 |
 
 ---
 
-### 3.9 配置管理 (config.c / config.h)
+### 3.9 UDP 隧道封装 (netio_udp_tunnel.c / netio_udp_tunnel.h)
 
-#### 3.9.1 配置结构体
+#### 3.9.1 概述
+
+可选的 ETH/IP/UDP 隧道封装层，用于在 WAN 链路上封装原始以太网帧。TX 方向添加 42 字节外层头（ETH 14 + IP 20 + UDP 8），RX 方向验证并剥离外层头。
+
+#### 3.9.2 接口
+
+```c
+#define UDP_TUNNEL_HDR_LEN  42  /* ETH(14) + IP(20) + UDP(8) */
+
+struct ipacc_netio *ipacc_udp_tunnel_wrap(struct ipacc_netio *inner,
+                                           const struct ipacc_cfg_udp_tunnel *cfg);
+```
+
+通过 `ipacc_udp_tunnel_wrap()` 包装现有 netio，对上层透明。在 `ipacc_init()` 中，若配置了 `udp_tunnel=true`，则在创建 WAN netio 后进行包装。
+
+#### 3.9.3 配置
+
+通过配置文件中的 `[udp_tunnel]` 段配置：
+- `udp_tunnel=true/false` — 启用/禁用
+- `tunnel_src_mac` / `tunnel_dst_mac` — 外层以太网 MAC 地址
+- `tunnel_src_ip` / `tunnel_dst_ip` — 外层 IP 地址
+- `tunnel_src_port` / `tunnel_dst_port` — 外层 UDP 端口
+
+UDP 校验和禁用（`uh->check = 0`）。
+
+### 3.10 许可证验证 (license.c / license.h)
+
+#### 3.10.1 概述
+
+从 Zynq ipacc 网关移植的许可证验证系统。许可证文件 `lic.dat`（98 字节 base64 编码 → 72 字节 RC4 解密）绑定到：
+- 指定网卡的 MAC 地址
+- Zynq FPGA DNA 序列号（通过 `/dev/mem` 物理地址 `0x40000000` 读取）
+
+验证失败时程序立即 `exit(1)`。
+
+#### 3.10.2 接口
+
+```c
+void check_license(void);  /* 验证许可证，失败则退出 */
+```
+
+在 `main()` 中，位于 `anti_timing_start()` 和 `anti_timing_end()` 之间调用，防止时序攻击绕过。
+
+### 3.11 反逆向工程保护 (anti_re.c / anti_re.h)
+
+#### 3.11.1 概述
+
+多层反逆向工程保护：
+
+1. **Ptrace 自附加** — `PTRACE_TRACEME` 失败表示调试器已附加
+2. **TracerPid 检查** — 读取 `/proc/self/status`，交叉验证调试器进程名（gdb, lldb, strace, ltrace, rr）
+3. **断点扫描** — 第一层：函数序言保护（所有架构，比较前 8 字节与构建时快照）；第二层：ARM/AArch64 全执行区域 BKPT/BRK/HLT 扫描
+4. **代码完整性** — `.text` 段 SHA-256 校验，跳过嵌入的完整性符号（`__ipacc_text_hash` 等），与构建时哈希比对
+5. **时序检查** — `CLOCK_MONOTONIC` 计时检测单步调试
+6. **硬件断点检测** — AArch64 硬件断点/观察点检测（`PTRACE_GETREGSET`）
+
+#### 3.11.2 接口
+
+```c
+void anti_re_early_init(void);       /* 启动早期调用 */
+void anti_bp_scan(void);             /* 周期性断点扫描 */
+int  anti_integrity_check(void);     /* 代码完整性校验，0=成功，-1=被篡改 */
+void anti_timing_start(void);        /* 开始计时 */
+void anti_timing_end(unsigned int threshold_us);  /* 超时则退出 */
+```
+
+完整性符号放置在 `.rodata.integrity` 段，由 `embed_hash.py` 后处理脚本填充。
+
+---
+
+### 3.12 配置管理 (config.c / config.h)
+
+#### 3.12.1 配置结构体
 
 ```c
 /* config.h */
@@ -2436,14 +2050,14 @@ struct ipacc_cfg {
 	struct ipacc_cfg_log    log;
 	struct ipacc_cfg_net    net;
 	struct ipacc_cfg_tcp    tcp;
-	struct rate_ctl_cfg     rate;
+	struct ipacc_cfg_qdisc   qdisc;
 	uint64_t                lkl_memory_mb;   /* LKL 内存大小 (MB), 默认 64 */
 	int                     test_mode;       /* 测试模式开关 */
 	char                    config_file[256]; /* 配置文件路径 */
 };
 ```
 
-#### 3.9.2 命令行参数
+#### 3.12.2 命令行参数
 
 ```
 用法: ipacc-ng [OPTIONS]
@@ -2477,7 +2091,7 @@ struct ipacc_cfg {
   --red-max-th <pct>      RED 最大阈值 (WAN带宽%), 默认: 90
   --red-max-p <pct>       RED 最大丢包概率 (%), 默认: 10
   --red-w-q <w>           RED EWMA 权重 (默认: 0.002)
-  --burst-factor <n>       Token Bucket 突发因子 (默认: 2)
+  pacing_burst (config file)  HTB 突发容量，字节 (默认: 131072)
   --tcp-priority <0|1>    TCP 优先发送 (默认: 0)
   --min-non-tcp-ratio <pct> 最小非TCP带宽占比 (%), 默认: 10
   --log-level <level>     日志级别: debug|info|warn|err (默认: info)
@@ -2486,7 +2100,7 @@ struct ipacc_cfg {
   -h, --help              打印帮助
 ```
 
-#### 3.9.3 配置文件格式
+#### 3.12.3 配置文件格式
 
 key=value 格式，以 `#` 开头为注释。键名与命令行参数对应 `--name` → `name`：
 
@@ -2534,7 +2148,7 @@ log_level = info
 
 > **注意：** 上表仅列出涉及类型/单位转换的关键映射项。全部配置项列表见 §3.9.2 命令行参数和 §3.9.3 配置文件示例。
 
-#### 3.9.3b 安全解析
+#### 3.12.3b 安全解析
 
 所有数值型配置值的解析均使用安全解析器（`parse_int()` / `parse_double()`），而非不提供错误检测的 `atoi()` / `atof()`。安全解析器使用 `strtol()` / `strtod()` 并检查：
 - 字符串是否被完整消费（尾随非空白字符导致解析失败）
@@ -2543,7 +2157,7 @@ log_level = info
 
 `--wan-bandwidth` 支持小数输入（如 `50.5`），内部使用 `parse_double()` 解析后乘以 `1000000.0` 转换为 bps。此项和 `--wan-rtt`、`--max-sessions` 均使用安全解析器。
 
-#### 3.9.4 函数接口
+#### 3.12.4 函数接口
 
 ```c
 int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv);
@@ -2574,7 +2188,7 @@ int ipacc_cfg_validate(const struct ipacc_cfg *cfg);  /* 返回 0 = 有效 */
 
 ---
 
-### 3.10 日志模块 (log.c / log.h)
+### 3.13 日志模块 (log.c / log.h)
 
 ```c
 /* log.h */
@@ -2597,7 +2211,7 @@ void _ipacc_log(int level, const char *file, int line,
 
 日志格式：
 ```
-2026-05-13T10:30:45.123 [INFO] lkl_proxy.c:234: new session: host1=10.0.1.5:45678 → host2=10.0.2.8:80
+2026-05-13T10:30:45.123 [INFO] proxy.c:234: new session: host1=10.0.1.5:45678 → host2=10.0.2.8:80
 ```
 
 - 时间戳精确到毫秒
@@ -2607,7 +2221,7 @@ void _ipacc_log(int level, const char *file, int line,
 
 ---
 
-### 3.11 统计模块 (stats.c / stats.h)
+### 3.14 统计模块 (stats.c / stats.h)
 
 ```c
 /* stats.h */
@@ -3074,7 +2688,7 @@ fail_lan_tap:
 | tcp_hook 注册失败 | 初始化阶段退出（关键路径）| §3.5.2 |
 | SCPS-TP 协商失败 | 降级为标准 TCP（BBR/SACK 仍生效）| §5.3 |
 | 速率控制队列溢出 | RED 丢包，更新统计，不影响其他连接 | §3.8.5 |
-| rate_ctl 初始化失败 | 初始化阶段退出（lkl_mutex_alloc 失败） | §3.1.3 步骤 12 |
+| qdisc 配置失败 | 初始化阶段退出（LKL netlink 错误） | §3.1.3 步骤 15 |
 | MAC pending 表满 | 丢弃 SYN，递增 mac_pending_overflow | §3.2.4 adapter_rx, §3.7.1 |
 | 测试模式初始化失败 | 退出，释放已创建资源 | §6.3 |
 
@@ -3086,7 +2700,7 @@ fail_lan_tap:
 |------|-----------|-------------|------|
 | session 结构体 | ~200 B | ~0.8 MB | `struct ipacc_session` + 双向缓冲区指针 |
 | 双向缓冲 | 4×BDP | 4×BDP×4096 | 每方向 `clamp(2×BDP, 64KB, 32MB)`，双向共 4×BDP |
-| 全局上下文 | — | ~1 MB | netio rings + rate_ctl queue + misc |
+| 全局上下文 | — | ~1 MB | netio rings + misc |
 | **总计** | — | **视 BDP 而定** | 主内存消耗在 session 缓冲 |
 
 缓冲区大小 = `clamp(2 × BDP, 64KB, sess_buf_cap)`，其中 `sess_buf_cap` 若通过 `--sess-buf-max` 指定则取其值，否则默认 32MB。示例：
@@ -3130,7 +2744,7 @@ tcp_hook → LKL TCP recv           T+5        LKL 协议栈
 epoll → proxy_relay()             T+10       host 主循环
 lkl_read() → lkl_write()          T+15       LKL 协议栈内 (socket A → socket B)
 LKL TCP 出向 → WAN virtio_net TX T+50       WAN netdev TX
-WAN netio ops->tx() → rate_ctl → WAN NIC T+100 host userspace TX
+WAN netio ops->tx() → kernel HTB+FQ qdisc → WAN NIC T+10 LKL kernel TX
 ```
 
 数据中继在 LKL 协议栈内完成（socket A 读到 socket B 写），不跨 LKL↔host 边界。
@@ -3231,11 +2845,11 @@ kill -USR1 $(pidof ipacc-ng)
 | FR-4.8 (长丢包恢复) | §4.1 — TCP_RETRANS_RETRIES=15 |
 | FR-4.9 (禁用 Nagle) | §4.1 — TCP_NODELAY |
 | FR-4.10 (PMTU) | §4.1 — IP_MTU_DISCOVER |
-| FR-4.11 (发送速率控制) | §3.8.5 — Token Bucket |
+| FR-4.11 (发送速率控制) | §3.8.5 — 内核 HTB+FQ qdisc |
 | FR-4.12 (RED 丢包) | §3.8.5 — RED 算法 |
-| FR-4.13 (RED 参数) | §3.8.3 — rate_ctl_cfg |
+| FR-4.13 (速率控制参数) | §3.8.4 — qdisc 配置参数 |
 | FR-4.14 (全部 WAN 流量) | §3.8.5 — TCP+非TCP 统一速率控制 |
-| FR-4.15 (TCP 优先) | §3.8.8 — rate_ctl_pick_next() |
+| FR-4.15 (TCP 优先) | §3.8.2 — HTB prio 调度 |
 | FR-4.16 (最小非TCP带宽) | §3.8.8 — min_non_tcp_ratio |
 | FR-5.1 (Option 20 协商) | §5.2/5.3 — Option 20 TLV 格式与 SYN 协商 |
 | FR-5.2 (LAN 不启用) | §3.6.7 — 仅 WAN socket 调用 wan_socket_setup() |
@@ -3278,9 +2892,9 @@ kill -USR1 $(pidof ipacc-ng)
 |------|------|------|---------|
 | D-Q1 | tcp_hook 注册机制：procfs vs LKL 内部调用 | **LKL 内部 syscall 直调**，新增 `sys_tcp_hook_register/unregister`，跳过 procfs | §3.5.2 userspace 实现，§5.1/5.5 内核 patch |
 | D-Q2 | TCP 缓冲区惰性分配 vs 一次性分配 | **一次性分配**，session 建立时根据带宽和 RTT 计算 BDP 后分配 2×BDP 大小 | §3.7.1 `sess_buf` 分配策略，§4.1 BDP 计算，§8 内存预算 |
-| D-Q3 | Session MAC 查找是否用 hash | **hash + 3-entry LRU cache**（`SESS_CACHE_ENTRIES=3`），五元组 hash 表 O(1) 查找 + 小容量 LRU cache 加速热点流。每个分组出向均需此查找，性能关键 | §3.7.2 `session_lookup_by_tuple()`，§3.8.10 MAC 头重写 |
+| D-Q3 | Session 查找 | **4096 bucket 五元组对称 hash 表**，O(1) 查找，每个分组出向均需此查找，性能关键 | §3.7.3 `session_lookup_by_tuple()` |
 | D-Q4 | VLAN 帧支持 | **支持**，classify 自动识别 VLAN 标签并记录 TPID 和 TCI，MAC 重写时保留原始 VLAN 头（含 TPID） | §3.3.2 classify 逻辑，§3.7.1 session VLAN 字段，§3.8.10 MAC 头重写 |
-| D-Q5 | RED w_q 运行时调整 | **不支持运行时调整**，使用固定可配置值，已有配置参数 `red_w_q`（见 §3.8.3 `rate_ctl_cfg`） | §3.8.1 `red_state.w_q` |
+| D-Q5 | qdisc 参数运行时调整 | **不支持运行时调整**，HTB+FQ qdisc 参数在初始化时通过 `qdisc_setup()` 配置 | §3.8.6 `qdisc_setup()` |
 | D-Q6 | MAC pending 表仅存储 SYN 帧 | **仅 SYN 帧存储 MAC**，非 SYN 数据帧跳过。避免已建立 session 的数据包反复创建无法回收的幽灵条目，防止 MAC 表被数据洪泛填满 | §3.3.2 `pkt_info.is_syn` 新增字段，§3.1.6 RX 数据流 SYN 判定逻辑 |
 | D-Q7 | 端口过滤实现方式 | **通配端口监听 + adapter_rx 分类过滤**，`--listen-port=0` 全端口通配监听；非零时在 adapter_rx 中将非目标端口 TCP 按非TCP 转发 | §3.2.4 adapter_rx 端口过滤分支，§3.6.4 lkl_proxy_init listen_port 绑定，§3.9.2 参数 |
 | D-Q8 | Session 缓冲区上限可配置 | **新增 `--sess-buf-max` 参数**，>0 时取代默认 32MB 上限，0=自动取 `min(32MB, 2×BDP)`。高带宽×高时延场景通过增大上限提升吞吐 | §3.7.3 session_alloc 缓冲区计算，§3.9.1 cfg 结构，§7.1 参数表 |

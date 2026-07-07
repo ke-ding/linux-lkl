@@ -234,7 +234,7 @@ struct mac_pending_entry {
 | `tools/lkl/ipacc-ng/session.h` | remove MAC fields from `ipacc_session` and `mac_pending_entry` |
 | `tools/lkl/ipacc-ng/session.c` | remove `session_lookup_and_fill_mac`, trim `mac_pending_*` |
 | `tools/lkl/ipacc-ng/netio.c` | `adapter_tx`: replace MAC lookup with `ipmac_lookup`; `adapter_rx`: call `ipmac_update` on SYN |
-| `tools/lkl/ipacc-ng/lkl_proxy.c` | `proxy_accept`: use slim pending table; remove `mac_pending_lookup_by_src` |
+| `tools/lkl/ipacc-ng/proxy.c` | `proxy_accept`: use slim pending table; remove `mac_pending_lookup_by_src` |
 | `tools/lkl/ipacc-ng/main.h` | `ipacc_ctx`: replace `mac_pending_table` with `ipmac_table` (or add alongside) |
 | `tools/lkl/ipacc-ng/main.c` | init/destroy `ipmac_table` |
 
