@@ -14,6 +14,9 @@
 #include <linux/if_ether.h>
 #include <linux/filter.h>
 
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
+
 #include <lkl.h>
 #include <lkl_host.h>
 #include "netio.h"
@@ -58,6 +61,42 @@ static int netio_rawsock_open(struct ipacc_netio *nio, const char *ifname,
 		return -1;
 	}
 	memcpy(nio->mac, ifr.ifr_hwaddr.sa_data, 6);
+
+	/* Disable segmentation and receive offloads on the LAN interface.
+	 * TSO/GSO produce super-packets that confuse the transparent proxy;
+	 * GRO reassembles on the receive path, also breaking transparency.
+	 */
+	{
+		int tso_fail = 0, gso_fail = 0;
+		struct ethtool_value val;
+
+		memset(&val, 0, sizeof(val));
+
+		val.cmd = ETHTOOL_STSO;
+		val.data = 0;
+		ifr.ifr_data = (char *)&val;
+		if (ioctl(fd, SIOCETHTOOL, &ifr) < 0)
+			tso_fail = 1;
+
+		val.cmd = ETHTOOL_SGSO;
+		val.data = 0;
+		ifr.ifr_data = (char *)&val;
+		if (ioctl(fd, SIOCETHTOOL, &ifr) < 0)
+			gso_fail = 1;
+
+		val.cmd = ETHTOOL_SGRO;
+		val.data = 0;
+		ifr.ifr_data = (char *)&val;
+		if (ioctl(fd, SIOCETHTOOL, &ifr) < 0)
+			ipacc_log(LOG_WARN,
+				  "rawsock: failed to disable GRO on %s",
+				  ifname);
+
+		if (tso_fail && gso_fail)
+			ipacc_log(LOG_WARN,
+				  "rawsock: failed to disable TSO/GSO on %s",
+				  ifname);
+	}
 
 	if (promisc) {
 		struct packet_mreq mr;

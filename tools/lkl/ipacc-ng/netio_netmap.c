@@ -7,6 +7,8 @@
 #include <sys/socket.h>
 #include <sys/poll.h>
 #include <net/if.h>
+#include <linux/ethtool.h>
+#include <linux/sockios.h>
 
 #define NETMAP_WITH_LIBS
 #include <net/netmap_user.h>
@@ -80,6 +82,39 @@ static int netio_netmap_open(struct ipacc_netio *nio, const char *ifname,
 				return -1;
 			}
 			memcpy(nio->mac, mac_ifr.ifr_hwaddr.sa_data, 6);
+
+			{
+				int tso_fail = 0, gso_fail = 0;
+				struct ethtool_value ev;
+
+				memset(&ev, 0, sizeof(ev));
+
+				ev.cmd = ETHTOOL_STSO;
+				ev.data = 0;
+				mac_ifr.ifr_data = (char *)&ev;
+				if (ioctl(s, SIOCETHTOOL, &mac_ifr) < 0)
+					tso_fail = 1;
+
+				ev.cmd = ETHTOOL_SGSO;
+				ev.data = 0;
+				mac_ifr.ifr_data = (char *)&ev;
+				if (ioctl(s, SIOCETHTOOL, &mac_ifr) < 0)
+					gso_fail = 1;
+
+				ev.cmd = ETHTOOL_SGRO;
+				ev.data = 0;
+				mac_ifr.ifr_data = (char *)&ev;
+				if (ioctl(s, SIOCETHTOOL, &mac_ifr) < 0)
+					ipacc_log(LOG_WARN,
+						  "netmap: failed to disable GRO on %s",
+						  ifname);
+
+				if (tso_fail && gso_fail)
+					ipacc_log(LOG_WARN,
+						  "netmap: failed to disable TSO/GSO on %s",
+						  ifname);
+			}
+
 			close(s);
 		}
 	}
