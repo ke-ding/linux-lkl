@@ -791,12 +791,28 @@ static int proxy_connect(struct ipacc_ctx *ctx, struct ipacc_session *sess)
 	bind_addr.sin_addr.lkl_s_addr = sess->orig_src_ip;
 	bind_addr.sin_port = sess->orig_src_port;
 
-	if (lkl_sys_bind(new_fd, (struct lkl_sockaddr *)&bind_addr,
-			 sizeof(bind_addr)) < 0) {
+	/*
+	 * Allow reuse of local port so that:
+	 * 1) Rapid reconnects don't fail on TIME_WAIT (e.g. FTP port 20).
+	 * 2) Concurrent connections from the same source port to different
+	 *    destinations can coexist (different 4-tuples, same local addr).
+	 * Without this, the second bind to e.g. server:20 fails EADDRINUSE.
+	 */
+	{
+		int on = 1;
+
+		lkl_sys_setsockopt(new_fd, LKL_SOL_SOCKET, LKL_SO_REUSEADDR,
+				   (char *)&on, sizeof(on));
+	}
+
+	ret = lkl_sys_bind(new_fd, (struct lkl_sockaddr *)&bind_addr,
+			 sizeof(bind_addr));
+	if (ret < 0) {
 		ipacc_log(LOG_WARN,
-			  "proxy_connect: bind to %08x:%d failed",
+			  "proxy_connect: bind to %08x:%d failed: %s",
 			  sess->orig_src_ip,
-			  ntohs(sess->orig_src_port));
+			  ntohs(sess->orig_src_port),
+			  lkl_strerror(ret));
 		lkl_sys_close(new_fd);
 		return -1;
 	}
