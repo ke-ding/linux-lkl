@@ -854,10 +854,7 @@ void ipacc_shutdown(struct ipacc_ctx *ctx)
 		/* 3. Unregister TCP hooks */
 		tcp_hook_unregister(lan_nd_id, TCP_HOOK_LAN);
 		tcp_hook_unregister(wan_nd_id, TCP_HOOK_WAN);
-#ifdef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	}
-#endif
-
 
 	/* 4. Close raw socket used for non-TCP qdisc */
 	if (ctx->wan_raw_sock >= 0) {
@@ -922,18 +919,22 @@ int main(int argc, char **argv)
 		goto err_exit;
 	}
 
-	/* 6. Verify code integrity before sensitive operations */
+	/* 6. Verify code integrity (release builds only) */
+#ifndef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	if (anti_integrity_check() < 0) {
 		ipacc_log(LOG_ERR, "Code integrity check failed");
 		ret = ERR_GENERIC;
 		goto err_exit;
 	}
 	anti_bp_scan();
+#endif
 
-	/* 7. Verify license (exits on failure) */
+	/* 7. License verification (release builds only) */
+#ifndef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	anti_timing_start();
 	check_license();
 	anti_timing_end(500000); /* 500 ms — single-step would take far longer */
+#endif
 
 	/* 8. Validate configuration */
 	if (ipacc_cfg_validate(&g_ctx->cfg) < 0) {
@@ -949,13 +950,15 @@ int main(int argc, char **argv)
 		goto err_exit;
 	}
 
-	/* 10. Re-verify integrity after init (catches post-init tampering) */
+	/* 10. Post-init integrity re-verify (release only) */
+#ifndef LKL_HOST_CONFIG_IPACC_TEST_MODE
 	if (anti_integrity_check() < 0) {
 		ipacc_log(LOG_ERR, "Post-init integrity check failed");
 		ret = ERR_GENERIC;
 		goto err_exit;
 	}
 	anti_bp_scan();
+#endif
 
 	/* 11. Run main event loop (blocks until shutdown) */
 	ipacc_run(g_ctx);

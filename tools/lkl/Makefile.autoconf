@@ -90,7 +90,7 @@ define posix_host
   $(if $(filter $(1),elf32-i386),$(call set_autoconf_var,I386,y))
   $(if $(strip $(call find_include,jsmn.h)),$(call set_autoconf_var,JSMN,y))
 	  $(call set_autoconf_var,IPACC_NG,y)
-	  $(if $(filter y,$(IPACC_RELEASE)),,$(call set_autoconf_var,IPACC_TEST_MODE,y))
+	  $(if $(filter y,$(IPACC_TEST_MODE)),$(call set_autoconf_var,IPACC_TEST_MODE,y))
 	  $(if $(strip $(call find_include,net/netmap_user.h)),$(call set_autoconf_var,NETMAP,y),$(call set_autoconf_var,RAWSOCK,y))
 	  $(call set_kernel_config,LKL_TCP_PROXY,y)
   $(if $(filter %,$(zpoline)),$(call zpoline_conf,$(zpoline)))

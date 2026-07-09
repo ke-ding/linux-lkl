@@ -68,8 +68,8 @@
 - 测试参数（--bw --rtt --loss --jitter）需与目标信道规格一致
 - 网关测试结果与同带宽基线对比，计算加速效率 = 网关吞吐 / 基线吞吐
 # 测试模式与发布模式
-- 默认编译为测试模式（定义 `LKL_HOST_CONFIG_IPACC_TEST_MODE`），启用 `--test-mode` 和 `--wan-fd` 参数，用于socketpair方式的测试（无需物理网卡）
-- 发布模式需设置环境变量 `IPACC_RELEASE`，此时不定义测试宏，禁用测试相关参数
+- 默认编译为发布模式（`LKL_HOST_CONFIG_IPACC_TEST_MODE` 未定义），禁用 `--test-mode` 和 `--wan-fd` 参数
+- 测试模式需设置 `IPACC_TEST_MODE=y`，启用测试相关参数和 socketpair 后端（无需物理网卡）
 # E2E测试注意事项
 - E2E测试（pytest）需要root权限，因为涉及网络命名空间、veth对、tc操作
 - 运行命令：`sudo pytest tools/lkl/tests/`
