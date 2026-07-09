@@ -22,10 +22,19 @@
 #include "netio.h"
 #include "log.h"
 
+/*
+ * 2-byte headroom (NET_IP_ALIGN) added so that the IP header at
+ * Ethernet offset 14 lands on a 4-byte boundary when the buffer is
+ * 4-byte aligned.  This lets classify_packet and the LKL kernel
+ * access header fields with native aligned loads on ARM.
+ */
+#define RAWSOCK_RX_HEADROOM 2
+
 struct netio_rawsock {
 	int	fd;
 	int	ifindex;
-	uint8_t	rx_buf[65536];
+	uint8_t	rx_buf[65536 + RAWSOCK_RX_HEADROOM]
+		__attribute__((aligned(4)));
 };
 
 static int netio_rawsock_open(struct ipacc_netio *nio, const char *ifname,
@@ -174,7 +183,8 @@ static int netio_rawsock_rx(struct ipacc_netio *nio, void **pkt, int *len,
 
 	(void)max;
 
-	n = recvfrom(rs->fd, rs->rx_buf, sizeof(rs->rx_buf),
+	n = recvfrom(rs->fd, rs->rx_buf + RAWSOCK_RX_HEADROOM,
+		     sizeof(rs->rx_buf) - RAWSOCK_RX_HEADROOM,
 		     MSG_DONTWAIT, NULL, NULL);
 	if (n < 0) {
 		if (errno == EAGAIN || errno == EWOULDBLOCK)
@@ -182,7 +192,7 @@ static int netio_rawsock_rx(struct ipacc_netio *nio, void **pkt, int *len,
 		return -1;
 	}
 
-	*pkt = rs->rx_buf;
+	*pkt = rs->rx_buf + RAWSOCK_RX_HEADROOM;
 	*len = n;
 	return 1;
 }
