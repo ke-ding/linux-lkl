@@ -999,7 +999,7 @@ static int proxy_relay(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 	 * the source fd to prevent an EPOLLIN hot loop, and wait for
 	 * EPOLLOUT to drain the buffer below high-water.
 	 */
-	if (sess->buf[buf_dir].len >= high_water) {
+	if (sess->buf[buf_dir].offset + sess->buf[buf_dir].len >= high_water) {
 		if (sess->buf[buf_dir].len > 0) {
 			session_epoll_mod(ctx, sess, from_fd, 0);
 			session_epoll_mod(ctx, sess, to_fd,
@@ -1013,7 +1013,7 @@ static int proxy_relay(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 	 */
 	{
 		int read_max = (int)sizeof(buf);
-		int buf_avail = sess->buf[buf_dir].cap - sess->buf[buf_dir].len;
+		int buf_avail = sess->buf[buf_dir].cap - sess->buf[buf_dir].offset - sess->buf[buf_dir].len;
 
 		if (read_max > buf_avail)
 			read_max = buf_avail;
@@ -1333,6 +1333,7 @@ static void proxy_close_session(struct ipacc_ctx *ctx,
 				  sess->lan_fd, NULL);
 		lkl_sys_shutdown(sess->lan_fd, SHUT_RDWR);
 		lkl_sys_close(sess->lan_fd);
+		sess->lan_fd = -1;
 	}
 
 	if (sess->wan_fd >= 0) {
@@ -1340,6 +1341,7 @@ static void proxy_close_session(struct ipacc_ctx *ctx,
 				  sess->wan_fd, NULL);
 		lkl_sys_shutdown(sess->wan_fd, SHUT_RDWR);
 		lkl_sys_close(sess->wan_fd);
+		sess->wan_fd = -1;
 	}
 
 	/* Aggregate per-session byte counters to global stats before freeing */
