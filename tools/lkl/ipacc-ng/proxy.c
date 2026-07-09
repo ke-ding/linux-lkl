@@ -332,6 +332,20 @@ int lkl_proxy_init(struct ipacc_ctx *ctx)
 		}
 	}
 	{
+		int ret = lkl_sys_setsockopt(ctx->lan_listen_fd, LKL_SOL_SOCKET,
+					     LKL_SO_REUSEADDR,
+					     (char *)&on, sizeof(on));
+		if (ret < 0) {
+			ipacc_log(LOG_ERR, "lan: setsockopt(SO_REUSEADDR) failed: %s",
+				  lkl_strerror(ret));
+			lkl_sys_close(ctx->lan_listen_fd);
+			lkl_sys_close(ctx->epoll_fd);
+			ctx->lan_listen_fd = -1;
+			ctx->epoll_fd = -1;
+			return -1;
+		}
+	}
+	{
 		int ret = lkl_sys_setsockopt(ctx->lan_listen_fd, LKL_IPPROTO_IP,
 					     LKL_IP_BIND_ADDRESS_NO_PORT,
 					     (char *)&on, sizeof(on));
@@ -397,6 +411,22 @@ int lkl_proxy_init(struct ipacc_ctx *ctx)
 					     (char *)&on, sizeof(on));
 		if (ret < 0) {
 			ipacc_log(LOG_ERR, "wan: setsockopt(IP_TRANSPARENT) failed: %s",
+				  lkl_strerror(ret));
+			lkl_sys_close(ctx->wan_listen_fd);
+			lkl_sys_close(ctx->lan_listen_fd);
+			lkl_sys_close(ctx->epoll_fd);
+			ctx->wan_listen_fd = -1;
+			ctx->lan_listen_fd = -1;
+			ctx->epoll_fd = -1;
+			return -1;
+		}
+	}
+	{
+		int ret = lkl_sys_setsockopt(ctx->wan_listen_fd, LKL_SOL_SOCKET,
+					     LKL_SO_REUSEADDR,
+					     (char *)&on, sizeof(on));
+		if (ret < 0) {
+			ipacc_log(LOG_ERR, "wan: setsockopt(SO_REUSEADDR) failed: %s",
 				  lkl_strerror(ret));
 			lkl_sys_close(ctx->wan_listen_fd);
 			lkl_sys_close(ctx->lan_listen_fd);
