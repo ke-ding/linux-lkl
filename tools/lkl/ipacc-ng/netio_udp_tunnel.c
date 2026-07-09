@@ -24,6 +24,12 @@
 #define ETH_HLEN	14
 #define ETH_P_IP	0x0800
 
+/*
+ * __packed__ on the pointer tells the compiler the target may be
+ * unaligned.  On ARM this generates byte-by-byte loads (ldrb)
+ * instead of word loads, avoiding alignment faults.
+ */
+
 struct ethhdr {
 	unsigned char	h_dest[ETH_ALEN];
 	unsigned char	h_source[ETH_ALEN];
@@ -67,7 +73,7 @@ static int tunnel_rx(struct ipacc_netio *nio, void **pkt, int *len, int max)
 {
 	struct udp_tunnel_state *ts = nio->priv;
 	struct ethhdr *eth;
-	struct iphdr *iph;
+	const struct iphdr __attribute__((__packed__)) *iph;
 	uint8_t *frame;
 	int ret;
 
@@ -89,7 +95,7 @@ static int tunnel_rx(struct ipacc_netio *nio, void **pkt, int *len, int max)
 		return 0;
 	}
 
-	iph = (struct iphdr *)(frame + ETH_HLEN);
+	iph = (const void *)(frame + ETH_HLEN);
 	if (iph->protocol != IPPROTO_UDP) {
 		ipacc_log(LOG_WARN, "tunnel rx: bad ip protocol %d",
 			  iph->protocol);

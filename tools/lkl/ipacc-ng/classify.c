@@ -8,8 +8,14 @@
 int classify_packet(const void *frame, int len, struct pkt_info *info)
 {
 	const struct ethhdr *eth;
-	const struct iphdr *iph;
-	const struct tcphdr *tcph;
+	/*
+	 * __packed__ on the pointer tells the compiler the target may be
+	 * unaligned.  On ARM this forces byte-byte-byte loads (ldrb)
+	 * instead of word loads (ldr/ldm), avoiding alignment faults
+	 * without the overhead of a full-struct memcpy.
+	 */
+	const struct iphdr __attribute__((__packed__)) *iph;
+	const struct tcphdr __attribute__((__packed__)) *tcph;
 	int eth_hdr_len = 14;
 	uint16_t ethertype;
 
@@ -53,7 +59,7 @@ int classify_packet(const void *frame, int len, struct pkt_info *info)
 		return PKT_NON_TCP;
 	}
 
-	iph = (const struct iphdr *)((const char *)frame + eth_hdr_len);
+	iph = (const void *)((const char *)frame + eth_hdr_len);
 
 	if (iph->version != 4 || iph->ihl < 5) {
 		info->pkt_type = PKT_NON_TCP;
@@ -75,8 +81,8 @@ int classify_packet(const void *frame, int len, struct pkt_info *info)
 		return PKT_NON_TCP;
 	}
 
-	tcph = (const struct tcphdr *)((const char *)frame + eth_hdr_len +
-				       iph->ihl * 4);
+	tcph = (const void *)((const char *)frame + eth_hdr_len +
+			      iph->ihl * 4);
 
 	info->tuple.src_port = tcph->source;
 	info->tuple.dst_port = tcph->dest;

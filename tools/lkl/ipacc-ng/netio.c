@@ -30,8 +30,10 @@ struct ipacc_netio_adapter {
 	struct ipacc_ctx	*ctx;
 	int			 role;
 	struct lkl_netdev	 nd;
-	uint8_t			 flat_buf[IPACC_MAX_FRAME];
-	uint8_t			 vlan_frame[IPACC_MAX_FRAME + 4];
+	uint8_t			 flat_buf[IPACC_MAX_FRAME]
+				 __attribute__((aligned(4)));
+	uint8_t			 vlan_frame[IPACC_MAX_FRAME + 4]
+				 __attribute__((aligned(4)));
 };
 
 /*
