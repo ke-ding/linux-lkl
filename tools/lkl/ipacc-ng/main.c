@@ -623,6 +623,18 @@ int ipacc_init(struct ipacc_ctx *ctx)
 			goto err_lkl;
 		}
 
+		/* Allow TIME_WAIT socket reuse for rapid client
+		 * reconnects with the same source port.
+		 */
+		{
+			int ret = lkl_sysctl("net.ipv4.tcp_tw_reuse", "1");
+			if (ret < 0) {
+				ipacc_log(LOG_ERR,
+					  "TCP tw_reuse failed (%d)", ret);
+				goto err_lkl;
+			}
+		}
+
 		/* The kernel default RTO minimum (200 ms) can be
 		 * shorter than the base RTT on high-latency paths.
 		 * Normal RTT jitter then triggers spurious timeouts,

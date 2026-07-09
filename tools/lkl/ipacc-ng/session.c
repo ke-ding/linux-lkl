@@ -257,12 +257,16 @@ void session_timeout_scan(struct ipacc_ctx *ctx,
 		ctx->stats.bytes_tcp_lan2wan += sess->bytes_lan2wan;
 		ctx->stats.bytes_tcp_wan2lan += sess->bytes_wan2lan;
 
-		/* Shutdown both fds before closing */
+		/* Remove from epoll, then shutdown and close */
 		if (sess->lan_fd >= 0) {
+			lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_DEL,
+					  sess->lan_fd, NULL);
 			lkl_sys_shutdown(sess->lan_fd, 2 /* SHUT_RDWR */);
 			lkl_sys_close(sess->lan_fd);
 		}
 		if (sess->wan_fd >= 0) {
+			lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_DEL,
+					  sess->wan_fd, NULL);
 			lkl_sys_shutdown(sess->wan_fd, 2 /* SHUT_RDWR */);
 			lkl_sys_close(sess->wan_fd);
 		}
