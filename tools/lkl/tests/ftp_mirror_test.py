@@ -178,16 +178,15 @@ def run_lftp_mirror(client_ns, server_ip, port, local_dir, exclude_list,
     """Run lftp mirror from client namespace. Returns (success, elapsed, output)."""
     lftp_cmds = (
         "set net:max-retries 5; "
-        "set net:timeout 120; "
-        "set net:reconnect-interval-base 5; "
+        "set net:timeout 30; "
+        "set net:reconnect-interval-base 10; "
         "set ftp:passive-mode on; "
-        f"set cmd:fail-exit yes; "
     )
     # Build exclude args
     exc_args = " ".join(f"--exclude {e}" for e in exclude_list)
     mirror_cmd = f"mirror --parallel=1 --verbose --no-perms {exc_args} / {local_dir}/"
 
-    full_cmd = f"{lftp_cmds} {mirror_cmd} quit"
+    full_cmd = f"{lftp_cmds} {mirror_cmd} exit"
     t0 = time.monotonic()
     proc = subprocess.run(
         ["ip", "netns", "exec", client_ns, "lftp",
