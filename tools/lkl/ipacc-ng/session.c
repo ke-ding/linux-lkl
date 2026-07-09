@@ -284,7 +284,7 @@ int session_buffer_append(struct ipacc_session *sess, int dir,
 {
 	struct sess_buf *buf = &sess->buf[dir];
 
-	if (buf->len + len > buf->cap) {
+	if (buf->offset + buf->len + len > buf->cap) {
 		ipacc_log(LOG_WARN,
 			  "session buffer overflow: dir=%d len=%d cap=%d",
 			  dir, buf->len + len, buf->cap);
