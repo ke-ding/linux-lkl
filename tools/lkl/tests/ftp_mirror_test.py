@@ -186,11 +186,11 @@ def run_lftp_mirror(client_ns, server_ip, port, local_dir, exclude_list,
     exc_args = " ".join(f"--exclude {e}" for e in exclude_list)
     mirror_cmd = f"mirror --parallel=1 --verbose --no-perms {exc_args} / {local_dir}/"
 
-    full_cmd = f"{lftp_cmds} {mirror_cmd} exit"
+    full_cmd = f"{lftp_cmds} {mirror_cmd}"
     t0 = time.monotonic()
     proc = subprocess.run(
         ["ip", "netns", "exec", client_ns, "lftp",
-         "-e", full_cmd, f"ftp://{server_ip}:{port}/"],
+         "-c", full_cmd, f"ftp://{server_ip}:{port}/"],
         capture_output=True, text=True, timeout=timeout_s)
     elapsed = time.monotonic() - t0
 
