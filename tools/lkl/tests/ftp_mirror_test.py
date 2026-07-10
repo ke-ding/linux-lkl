@@ -106,7 +106,7 @@ def write_gw_conf(path, lan, wan, bw, rtt, log):
         f.write(f"log_level = info\n")
         f.write(f"log_file = {log}\n")
         f.write(f"max_tcp_connections = 256\n")
-        f.write(f"keepalive_timeout = 600000\n")
+        f.write(f"keepalive_timeout = 86400000\n")  # 24h — prevent idle control connection timeout during large mirrors
 
 
 class GW:
