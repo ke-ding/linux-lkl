@@ -58,7 +58,6 @@ def send_file(conn, filepath, data_sock):
 
 
 def handle_client(conn, addr):
-    conn.settimeout(300)  # 5 min idle timeout
     send(conn, "220 FTP server ready")
     data_sock = None
     cwd = ROOT
