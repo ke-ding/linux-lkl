@@ -207,8 +207,7 @@ struct ipacc_session *session_lookup_by_fd(struct session_registry *reg, int fd)
 }
 
 void session_timeout_scan(struct ipacc_ctx *ctx,
-			  int connect_timeout_ms,
-			  int keepalive_timeout_ms)
+			  int connect_timeout_ms)
 {
 	struct session_registry *reg = &ctx->sessions;
 	struct ipacc_session *sess, *tmp;
@@ -226,10 +225,6 @@ void session_timeout_scan(struct ipacc_ctx *ctx,
 
 		if (sess->state == SESS_CONNECTING &&
 		    now - sess->connect_start > (uint64_t)connect_timeout_ms)
-			timed_out = 1;
-
-		if (sess->state >= SESS_ESTABLISHED &&
-		    now - sess->last_activity > (uint64_t)keepalive_timeout_ms)
 			timed_out = 1;
 
 		if (!timed_out)

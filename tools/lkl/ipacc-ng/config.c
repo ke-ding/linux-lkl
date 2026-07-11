@@ -186,7 +186,6 @@ static void set_defaults(struct ipacc_cfg *cfg)
 	cfg->tcp.max_sessions = 256;
 	strncpy(cfg->tcp.cc_algo, "bbr", sizeof(cfg->tcp.cc_algo) - 1);
 	cfg->tcp.connect_timeout_ms = 30000;
-	cfg->tcp.keepalive_timeout_ms = 120000;
 	cfg->tcp.keepalive_idle = 60;
 	cfg->tcp.keepalive_intvl = 10;
 	cfg->tcp.keepalive_probes = 5;
@@ -316,8 +315,6 @@ int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path)
 				sizeof(cfg->tcp.cc_algo) - 1);
 		} else if (!strcmp(key, "connect_timeout")) {
 			cfg->tcp.connect_timeout_ms = atoi(value);
-		} else if (!strcmp(key, "keepalive_timeout")) {
-			cfg->tcp.keepalive_timeout_ms = atoi(value);
 		} else if (!strcmp(key, "wan_mtu")) {
 			cfg->net.wan_mtu = atoi(value);
 		} else if (!strcmp(key, "io_mode")) {
@@ -655,12 +652,6 @@ int ipacc_cfg_validate(const struct ipacc_cfg *cfg)
 	if (cfg->qdisc.max_non_tcp_pct < 0 ||
 	    cfg->qdisc.max_non_tcp_pct > 100) {
 		fprintf(stderr, "max-non-tcp-pct must be in [0, 100]\n");
-		return -1;
-	}
-
-	if (cfg->tcp.connect_timeout_ms >= cfg->tcp.keepalive_timeout_ms) {
-		fprintf(stderr,
-			"connect-timeout must be < keepalive-timeout\n");
 		return -1;
 	}
 

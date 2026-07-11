@@ -65,13 +65,12 @@ def setup_network(rtt_ms, loss_pct, jitter_ms):
     return "dg_c", "dg_s", "dg-v0", "dg-v1", "10.253.0.1", "10.253.0.2", "dg-w0", "dg-w1"
 
 
-def write_gw_conf(path, lan, wan, bw, rtt, log, keepalive_ms):
+def write_gw_conf(path, lan, wan, bw, rtt, log):
     with open(path, "w") as f:
         f.write(f"lan = {lan}\nwan = {wan}\nio_mode = rawsock\n")
         f.write(f"wan_bandwidth = {bw}\nwan_rtt = {rtt}\n")
         f.write(f"log_level = debug\nlog_file = {log}\n")
         f.write(f"max_tcp_connections = 64\n")
-        f.write(f"keepalive_timeout = {keepalive_ms}\n")
 
 
 class Gateway:
@@ -127,10 +126,9 @@ def main():
 
     # WAN params
     rtt = 500; loss = 5.0; jitter = 15
-    keepalive_ms = 120000  # 2 min — short enough to trigger but long enough to download
 
     H("Diag: FTP QUIT/221 stall through gateway")
-    I(f"WAN: RTT={rtt}ms Loss={loss}% Jitter={jitter}% Keepalive={keepalive_ms}ms")
+    I(f"WAN: RTT={rtt}ms Loss={loss}% Jitter={jitter}%")
     I(f"Test dir: {test_dir}")
 
     cleanup()
@@ -138,8 +136,8 @@ def main():
 
     c1 = os.path.join(td, "g1.conf"); c2 = os.path.join(td, "g2.conf")
     l1 = os.path.join(td, "g1.log"); l2 = os.path.join(td, "g2.log")
-    write_gw_conf(c1, cl, w0, 100, rtt, l1, keepalive_ms)
-    write_gw_conf(c2, sl, w1, 100, rtt, l2, keepalive_ms)
+    write_gw_conf(c1, cl, w0, 100, rtt, l1)
+    write_gw_conf(c2, sl, w1, 100, rtt, l2)
     g1 = Gateway(c1); g2 = Gateway(c2)
 
     I("Starting gateways...")

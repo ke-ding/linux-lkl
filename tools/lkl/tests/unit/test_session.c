@@ -578,50 +578,11 @@ TEST(test_session_connect_timeout_cleans_expired)
 	sess->connect_start = ipacc_time_ms() - 40000; /* 40s ago */
 
 	/* Run timeout scan with 30s connect timeout, 120s keepalive */
-	session_timeout_scan(&ctx, 30000, 120000);
+	session_timeout_scan(&ctx, 30000);
 
 	/* Session should be freed by timeout_scan → count should decrement */
 	ASSERT_EQ(ctx.sessions.count, 0,
 		  "expired CONNECTING session should be cleaned up");
-	ASSERT_EQ(ctx.stats.sessions_timeout, 1ULL,
-		  "timeout counter should be incremented");
-
-	session_registry_destroy(&ctx.sessions);
-}
-
-/* ================================================================
- * TC-SESS-003: Keepalive timeout (idle session cleanup)
- * ================================================================ */
-
-TEST(test_session_keepalive_timeout_cleans_idle)
-{
-	/*
-	 * TC-SESS-003: Sessions in ESTABLISHED state idle longer than
-	 * keepalive_timeout_ms are cleaned up.
-	 */
-	struct ipacc_ctx ctx;
-	struct ipacc_cfg_qdisc qdisc;
-
-	memset(&qdisc, 0, sizeof(qdisc));
-	qdisc.wan_bandwidth_bps = 100000000;
-	qdisc.wan_rtt_ms = 500;
-
-	memset(&ctx, 0, sizeof(ctx));
-	session_registry_init(&ctx.sessions, 100);
-
-	struct ipacc_session *sess = session_alloc(&ctx.sessions, &qdisc);
-
-	ASSERT_NOT_NULL(sess, "session should be allocated");
-
-	/* Mark session as ESTABLISHED with old last_activity */
-	sess->state = SESS_ESTABLISHED;
-	sess->last_activity = ipacc_time_ms() - 200000; /* 200s ago */
-
-	/* Run timeout scan with 30s connect timeout, 120s keepalive timeout */
-	session_timeout_scan(&ctx, 30000, 120000);
-
-	ASSERT_EQ(ctx.sessions.count, 0,
-		  "idle ESTABLISHED session should be cleaned up by keepalive");
 	ASSERT_EQ(ctx.stats.sessions_timeout, 1ULL,
 		  "timeout counter should be incremented");
 
@@ -655,7 +616,7 @@ TEST(test_session_active_not_timed_out)
 	sess->state = SESS_ESTABLISHED;
 	sess->last_activity = ipacc_time_ms(); /* just now */
 
-	session_timeout_scan(&ctx, 30000, 120000);
+	session_timeout_scan(&ctx, 30000);
 
 	ASSERT_EQ(ctx.sessions.count, 1,
 		  "recently-active session should NOT be timed out");
@@ -790,8 +751,7 @@ int main(void)
 	/* TC-SESS-002: Connection timeout */
 	RUN_TEST(test_session_connect_timeout_cleans_expired);
 
-	/* TC-SESS-003: Keepalive timeout */
-	RUN_TEST(test_session_keepalive_timeout_cleans_idle);
+	/* TC-SESS-003: Active session survives timeout scan */
 	RUN_TEST(test_session_active_not_timed_out);
 
 	/* TC-SESS-004: Full lifecycle / RST */

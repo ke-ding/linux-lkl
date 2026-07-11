@@ -149,7 +149,7 @@ class Gateway:
         self.pid = None
 
     def start(self, lan_if, wan_if, wan_bw, wan_rtt, max_sessions=128,
-              extra_args=None, keepalive_timeout=600000):
+              extra_args=None):
         cfg_path = str(self.log_path).replace('.log', '.conf')
         with open(cfg_path, 'w') as f:
             f.write(f"lan = {lan_if}\n")
@@ -158,7 +158,6 @@ class Gateway:
             f.write(f"wan_bandwidth = {wan_bw}\n")
             f.write(f"wan_rtt = {wan_rtt}\n")
             f.write(f"max_tcp_connections = {max_sessions}\n")
-            f.write(f"keepalive_timeout = {keepalive_timeout}\n")
             f.write(f"log_level = info\n")
             f.write(f"log_file = {self.log_path}\n")
             if extra_args:
@@ -397,12 +396,10 @@ def run_ftp_test(label, rtt, loss, wan_bw, duration, max_sessions,
 
     def _start_gw1():
         start_results["gw1"] = gw1.start(client_lan, wan_gw1, wan_bw, rtt,
-                                         max_sessions, extra_gw_args,
-                                         keepalive_timeout=duration*1000+30000)
+                                         max_sessions, extra_gw_args)
     def _start_gw2():
         start_results["gw2"] = gw2.start(server_lan, wan_gw2, wan_bw, rtt,
-                                         max_sessions, extra_gw_args,
-                                         keepalive_timeout=duration*1000+30000)
+                                         max_sessions, extra_gw_args)
 
     t1 = threading.Thread(target=_start_gw1, name="gw1-start")
     t2 = threading.Thread(target=_start_gw2, name="gw2-start")
