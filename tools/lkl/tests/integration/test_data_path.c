@@ -360,52 +360,6 @@ TEST(test_session_lookup_by_fd_for_epoll)
 }
 
 /* ================================================================
- * IT-DP-006: Session timeout with classified session data
- *
- * TCP keepalive timeout should close sessions that have been idle
- * beyond the keepalive threshold.
- * ================================================================ */
-
-TEST(test_session_timeout_scan_established_idle)
-{
-	reset_test_time();
-
-	struct ipacc_ctx ctx;
-	memset(&ctx, 0, sizeof(ctx));
-
-	struct ipacc_cfg_qdisc rate_cfg;
-	memset(&rate_cfg, 0, sizeof(rate_cfg));
-	rate_cfg.wan_bandwidth_bps = 100000000;
-	rate_cfg.wan_rtt_ms = 500;
-
-	session_registry_init(&ctx.sessions, 64);
-
-	/* Create an established session */
-	struct ipacc_session *sess = session_alloc(&ctx.sessions, &rate_cfg);
-	ASSERT_NOT_NULL(sess, "session allocated");
-
-	sess->state = SESS_ESTABLISHED;
-	sess->last_activity = ipacc_time_ms();
-	sess->orig_src_ip = 0x0a010101;
-	sess->orig_dst_ip = 0x0a010102;
-	sess->orig_src_port = 40000;
-	sess->orig_dst_port = 80;
-	session_hash_insert(&ctx.sessions, sess);
-
-	ASSERT_EQ(ctx.sessions.count, 1, "should have 1 session");
-
-	/* Advance time past keepalive timeout */
-	mock_time_advance_ms(70000); /* 70 seconds idle, keepalive default is ~60s */
-
-	/* Scan with keepalive_timeout_ms=60000 */
-	session_timeout_scan(&ctx, 15000, 60000);
-
-	ASSERT_EQ(ctx.sessions.count, 0, "idle session should be timed out");
-
-	session_registry_destroy(&ctx.sessions);
-}
-
-/* ================================================================
  * IT-DP-007: Session connect timeout
  *
  * Sessions stuck in CONNECTING state should timeout.
@@ -442,7 +396,7 @@ TEST(test_session_connect_timeout)
 	mock_time_advance_ms(25000);
 
 	/* connect_timeout_ms=15000, keepalive_timeout_ms=60000 */
-	session_timeout_scan(&ctx, 15000, 60000);
+	session_timeout_scan(&ctx, 15000);
 
 	ASSERT_EQ(ctx.sessions.count, 0,
 		  "CONNECTING session past timeout should be removed");
@@ -516,7 +470,6 @@ int main(void)
 	RUN_TEST(test_bidirectional_buffers_independent);
 	RUN_TEST(test_buffer_overflow_detection);
 	RUN_TEST(test_session_lookup_by_fd_for_epoll);
-	RUN_TEST(test_session_timeout_scan_established_idle);
 	RUN_TEST(test_session_connect_timeout);
 	RUN_TEST(test_classify_session_gw2_role_flow);
 

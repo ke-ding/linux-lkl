@@ -166,12 +166,11 @@ class Gateway:
         self.pid = None
 
     def start(self, lan_if, wan_if, wan_bw, wan_rtt, max_sessions=128,
-              extra_args=None, keepalive_timeout=600000):
+              extra_args=None):
         """Start ipacc-ng in rawsock mode (non-test), LAN + WAN on veth."""
         cmd = [str(IPACC_BIN),
                "--lan", lan_if, "--wan", wan_if,
                "--io-mode", "rawsock",
-               "--keepalive-timeout", str(keepalive_timeout),
                "--wan-bandwidth", str(wan_bw), "--wan-rtt", str(wan_rtt),
                "--log-level", "info", "--log-file", str(self.log_path),
                "--max-tcp-connections", str(max_sessions)]
@@ -291,12 +290,10 @@ def run_single_test(label, rtt, loss, wan_bw, duration, parallel, max_sessions,
 
     def _start_gw1():
         start_results["gw1"] = gw1.start(client_lan, wan_gw1, wan_bw, rtt,
-                                         max_sessions, extra_gw_args,
-                                         keepalive_timeout=duration*1000+15000)
+                                         max_sessions, extra_gw_args)
     def _start_gw2():
         start_results["gw2"] = gw2.start(server_lan, wan_gw2, wan_bw, rtt,
-                                         max_sessions, extra_gw_args,
-                                         keepalive_timeout=duration*1000+15000)
+                                         max_sessions, extra_gw_args)
 
     t1 = threading.Thread(target=_start_gw1, name="gw1-start")
     t2 = threading.Thread(target=_start_gw2, name="gw2-start")

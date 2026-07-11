@@ -1421,8 +1421,7 @@ int lkl_proxy_poll(struct ipacc_ctx *ctx)
 	{
 		uint64_t now = ipacc_time_ms();
 
-		session_timeout_scan(ctx, ctx->cfg.tcp.connect_timeout_ms,
-				     ctx->cfg.tcp.keepalive_timeout_ms);
+		session_timeout_scan(ctx, ctx->cfg.tcp.connect_timeout_ms);
 		mac_pending_timeout(&ctx->mac_pending, now);
 	}
 

@@ -23,7 +23,6 @@ struct ipacc_cfg_tcp {
 	int	max_sessions;
 	int	channel_condition;
 	int	connect_timeout_ms;
-	int	keepalive_timeout_ms;
 	int	keepalive_idle;
 	int	keepalive_intvl;
 	int	keepalive_probes;

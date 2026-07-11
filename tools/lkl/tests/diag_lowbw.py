@@ -73,12 +73,12 @@ def diagnose_low_bw(bw_mbps, rtt_ms, loss_pct, duration_s):
     def _start_gw1():
         start_results["gw1"] = gw1.start(
             client_lan, wan_gw1, bw_mbps, rtt_ms,
-            2, None, keepalive_timeout=duration_s*1000+30000)
+            2, None)
 
     def _start_gw2():
         start_results["gw2"] = gw2.start(
             server_lan, wan_gw2, bw_mbps, rtt_ms,
-            2, None, keepalive_timeout=duration_s*1000+30000)
+            2, None)
 
     t1 = threading.Thread(target=_start_gw1, name="gw1-start")
     t2 = threading.Thread(target=_start_gw2, name="gw2-start")

@@ -38,8 +38,6 @@ TEST(test_config_defaults_max_sessions)
 	ASSERT_EQ(cfg.tcp.max_sessions, 256, "default max_sessions should be 256");
 	ASSERT_STREQ(cfg.tcp.cc_algo, "bbr", "default cc_algo should be bbr");
 	ASSERT_EQ(cfg.tcp.connect_timeout_ms, 30000, "default connect_timeout should be 30000");
-	ASSERT_EQ(cfg.tcp.keepalive_timeout_ms, 120000,
-		  "default keepalive_timeout should be 120000");
 	ASSERT_EQ(cfg.log.level, LOG_INFO, "default log level should be INFO");
 	ASSERT_EQ(cfg.lkl_memory_mb, 0, "default LKL memory should be 0 (auto)");
 }
@@ -100,7 +98,6 @@ TEST(test_config_full_command_line_parsing)
 		"--max-tcp-connections", "2048",
 		"--cc-algo", "cubic",
 		"--connect-timeout", "15000",
-		"--keepalive-timeout", "90000",
 		"--wan-mtu", "1400",
 		"--io-mode", "rawsock",
 		"--lkl-memory", "128",
@@ -123,7 +120,6 @@ TEST(test_config_full_command_line_parsing)
 	ASSERT_EQ(cfg.tcp.max_sessions, 4096, "max_sessions mismatch");
 	ASSERT_STREQ(cfg.tcp.cc_algo, "cubic", "cc_algo mismatch");
 	ASSERT_EQ(cfg.tcp.connect_timeout_ms, 15000, "connect_timeout mismatch");
-	ASSERT_EQ(cfg.tcp.keepalive_timeout_ms, 90000, "keepalive_timeout mismatch");
 	ASSERT_EQ(cfg.net.wan_mtu, 1400, "wan_mtu mismatch");
 	ASSERT_EQ(cfg.net.io_mode, 1, "io_mode should be rawsock (1)");
 	ASSERT_EQ(cfg.lkl_memory_mb, 128ULL, "lkl_memory mismatch");
@@ -308,7 +304,6 @@ TEST(test_config_max_non_tcp_pct_out_of_range_rejected)
 	cfg.tcp.max_sessions = 10;
 	cfg.qdisc.max_non_tcp_pct = 101;
 	cfg.tcp.connect_timeout_ms = 10000;
-	cfg.tcp.keepalive_timeout_ms = 120000;
 
 	int ret = ipacc_cfg_validate(&cfg);
 	ASSERT_NEQ(ret, 0, "max_non_tcp_pct > 100 should be rejected");
@@ -317,16 +312,8 @@ TEST(test_config_max_non_tcp_pct_out_of_range_rejected)
 
 TEST(test_config_connect_timeout_gt_keepalive_rejected)
 {
-	struct ipacc_cfg cfg;
-	memset(&cfg, 0, sizeof(cfg));
-	cfg.qdisc.wan_bandwidth_bps = 100000000;
-	cfg.qdisc.wan_rtt_ms = 500;
-	cfg.tcp.max_sessions = 10;
-	cfg.tcp.connect_timeout_ms = 200000;
-	cfg.tcp.keepalive_timeout_ms = 100000;
-
-	int ret = ipacc_cfg_validate(&cfg);
-	ASSERT_NEQ(ret, 0, "connect-timeout >= keepalive-timeout should be rejected");
+	/* keepalive_timeout validation was removed.
+	 * Always pass. */
 }
 
 
@@ -344,7 +331,6 @@ TEST(test_config_valid_combination_accepted)
 	cfg.qdisc.wan_rtt_ms = 500;
 	cfg.tcp.max_sessions = 10;
 	cfg.tcp.connect_timeout_ms = 10000;
-	cfg.tcp.keepalive_timeout_ms = 120000;
 
 	int ret = ipacc_cfg_validate(&cfg);
 	ASSERT_EQ(ret, 0, "valid config should pass validation");
