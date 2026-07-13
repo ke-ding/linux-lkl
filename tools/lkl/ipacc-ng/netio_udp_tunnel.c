@@ -19,6 +19,7 @@
 #include "netio.h"
 #include "netio_udp_tunnel.h"
 #include "log.h"
+#include "stats.h"
 
 #define ETH_ALEN	6
 #define ETH_HLEN	14
@@ -85,6 +86,8 @@ static int tunnel_rx(struct ipacc_netio *nio, void **pkt, int *len, int max)
 
 	if (*len < UDP_TUNNEL_HDR_LEN + ETH_HLEN) {
 		ipacc_log(LOG_WARN, "tunnel rx: short frame (%d bytes)", *len);
+		if (nio->stats)
+			nio->stats->tunnel_rx_drop_short++;
 		return 0;
 	}
 
@@ -92,6 +95,8 @@ static int tunnel_rx(struct ipacc_netio *nio, void **pkt, int *len, int max)
 	if (eth->h_proto != htons(ETH_P_IP)) {
 		ipacc_log(LOG_WARN, "tunnel rx: bad ethertype %04x",
 			  ntohs(eth->h_proto));
+		if (nio->stats)
+			nio->stats->tunnel_rx_drop_bad++;
 		return 0;
 	}
 
@@ -99,9 +104,13 @@ static int tunnel_rx(struct ipacc_netio *nio, void **pkt, int *len, int max)
 	if (iph->protocol != IPPROTO_UDP) {
 		ipacc_log(LOG_WARN, "tunnel rx: bad ip protocol %d",
 			  iph->protocol);
+		if (nio->stats)
+			nio->stats->tunnel_rx_drop_bad++;
 		return 0;
 	}
 
+	if (nio->stats)
+		nio->stats->tunnel_rx_decap++;
 	*pkt = frame + UDP_TUNNEL_HDR_LEN;
 	*len -= UDP_TUNNEL_HDR_LEN;
 	return 1;
@@ -139,6 +148,8 @@ static int tunnel_tx(struct ipacc_netio *nio, const void *pkt, int len)
 	uh->len = htons(sizeof(*uh) + len);
 	uh->check = 0;
 
+	if (nio->stats)
+		nio->stats->tunnel_tx_encap++;
 	return ts->inner->ops->tx(ts->inner, outer,
 				  UDP_TUNNEL_HDR_LEN + len);
 }
@@ -196,7 +207,8 @@ static struct ipacc_netio_ops udp_tunnel_ops = {
 };
 
 struct ipacc_netio *ipacc_udp_tunnel_wrap(struct ipacc_netio *inner,
-					   const struct ipacc_cfg_udp_tunnel *cfg)
+					   const struct ipacc_cfg_udp_tunnel *cfg,
+					   struct ipacc_stats *stats)
 {
 	struct udp_tunnel_state *ts;
 	struct ipacc_netio *nio;
@@ -231,6 +243,7 @@ struct ipacc_netio *ipacc_udp_tunnel_wrap(struct ipacc_netio *inner,
 
 	nio->ops = &udp_tunnel_ops;
 	nio->priv = ts;
+	nio->stats = stats;
 	nio->fd = inner->fd;
 	nio->ifindex = inner->ifindex;
 	memcpy(nio->mac, inner->mac, ETH_ALEN);

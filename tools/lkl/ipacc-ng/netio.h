@@ -8,6 +8,7 @@
 #define NETIO_ROLE_LAN	0
 #define NETIO_ROLE_WAN	1
 
+struct ipacc_stats;  /* forward declaration from stats.h */
 /* I/O mode constants */
 #define IO_MODE_NETMAP	0
 #define IO_MODE_RAWSOCK	1
@@ -38,6 +39,7 @@ struct ipacc_netio {
 	int			ifindex;
 	int			fd;
 	struct lkl_mutex	*tx_lock;
+	struct ipacc_stats	*stats;
 };
 
 /* Factory functions */

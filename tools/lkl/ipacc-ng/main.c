@@ -407,7 +407,8 @@ int ipacc_init(struct ipacc_ctx *ctx)
 	if (ctx->cfg.tunnel.enabled) {
 		struct ipacc_netio *tun;
 
-		tun = ipacc_udp_tunnel_wrap(ctx->wan_netio, &ctx->cfg.tunnel);
+		tun = ipacc_udp_tunnel_wrap(ctx->wan_netio, &ctx->cfg.tunnel,
+					     &ctx->stats);
 		if (!tun) {
 			ipacc_log(LOG_ERR, "Failed to create UDP tunnel");
 			goto err_wan_netio;
