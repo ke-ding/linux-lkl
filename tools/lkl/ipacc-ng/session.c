@@ -252,6 +252,12 @@ void session_timeout_scan(struct ipacc_ctx *ctx,
 		ctx->stats.bytes_tcp_lan2wan += sess->bytes_lan2wan;
 		ctx->stats.bytes_tcp_wan2lan += sess->bytes_wan2lan;
 
+		ipacc_log(LOG_INFO,
+			  "session timeout: src=%08x:%d dst=%08x:%d state=%d",
+			  sess->orig_src_ip, ntohs(sess->orig_src_port),
+			  sess->orig_dst_ip, ntohs(sess->orig_dst_port),
+			  sess->state);
+
 		/* Remove from epoll, then shutdown and close */
 		if (sess->lan_fd >= 0) {
 			lkl_sys_epoll_ctl(ctx->epoll_fd, LKL_EPOLL_CTL_DEL,
