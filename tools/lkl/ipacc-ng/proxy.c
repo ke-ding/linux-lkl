@@ -918,7 +918,6 @@ static int proxy_connect(struct ipacc_ctx *ctx, struct ipacc_session *sess)
 	if (ret == 0) {
 		/* Immediate connect success */
 		sess->state = SESS_ESTABLISHED;
-		ctx->stats.sessions_established++;
 
 		memset(&ev, 0, sizeof(ev));
 		ev.events = LKL_EPOLLIN;
@@ -1030,8 +1029,6 @@ static int proxy_relay(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 			if (dir == DIR_LAN2WAN) {
 				sess->bytes_lan2wan += nread;
 				sess->pkts_lan2wan++;
-				ctx->stats.wan_sock_write_bytes += nread;
-				ctx->stats.wan_sock_write_calls++;
 			} else {
 				sess->bytes_wan2lan += nread;
 				sess->pkts_wan2lan++;
@@ -1071,8 +1068,6 @@ static int proxy_relay(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 		/* nwritten <= 0 */
 		if (nwritten == -LKL_EAGAIN || nwritten == -LKL_EWOULDBLOCK) {
 			/* Write blocked: buffer all data and enable EPOLLOUT */
-			if (dir == DIR_LAN2WAN)
-				ctx->stats.wan_sock_write_eagain++;
 			if (session_buffer_append(sess, buf_dir, buf,
 						  (int)nread) < 0) {
 				ipacc_log(LOG_WARN,
@@ -1146,10 +1141,6 @@ static int proxy_drain_buffer(struct ipacc_ctx *ctx,
 
 	if (ret > 0) {
 		/* Some data was written. Check if buffer is now empty. */
-		if (buf_dir == DIR_LAN2WAN) {
-			ctx->stats.wan_sock_write_bytes += ret;
-			ctx->stats.wan_sock_write_calls++;
-		}
 		if (sess->buf[buf_dir].len == 0) {
 			/* Fully drained: remove EPOLLOUT */
 			session_epoll_mod(ctx, sess, to_fd, LKL_EPOLLIN);
@@ -1170,8 +1161,6 @@ static int proxy_drain_buffer(struct ipacc_ctx *ctx,
 	if (ret == -LKL_EAGAIN || ret == -LKL_EWOULDBLOCK) {
 		/* Write blocked: remove EPOLLOUT to prevent epoll hot loop.
 		 * The caller re-enables EPOLLOUT when more draining is needed. */
-		if (buf_dir == DIR_LAN2WAN)
-			ctx->stats.wan_sock_write_eagain++;
 		session_epoll_mod(ctx, sess, to_fd, LKL_EPOLLIN);
 		return 0;
 	}
@@ -1247,7 +1236,6 @@ static int proxy_handle_session_event(struct ipacc_ctx *ctx,
 
 		/* Connect succeeded: transition to ESTABLISHED */
 		sess->state = SESS_ESTABLISHED;
-		ctx->stats.sessions_established++;
 
 		/* Switch epoll to wait for read events */
 		session_epoll_mod(ctx, sess, fd, LKL_EPOLLIN);
