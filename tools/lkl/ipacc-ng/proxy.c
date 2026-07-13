@@ -1159,9 +1159,13 @@ static int proxy_drain_buffer(struct ipacc_ctx *ctx,
 
 	/* ret < 0: error */
 	if (ret == -LKL_EAGAIN || ret == -LKL_EWOULDBLOCK) {
-		/* Write blocked: remove EPOLLOUT to prevent epoll hot loop.
-		 * The caller re-enables EPOLLOUT when more draining is needed. */
-		session_epoll_mod(ctx, sess, to_fd, LKL_EPOLLIN);
+		/* Write blocked: leave epoll unchanged so that
+		 * EPOLLOUT fires again when the fd becomes writable.
+		 * Level-triggered EPOLLOUT does not fire on a
+		 * non-writable fd, so there is no hot-loop risk.
+		 * Removing EPOLLOUT here deadlocks when the source
+		 * fd's EPOLLIN was also removed by backpressure.
+		 */
 		return 0;
 	}
 
