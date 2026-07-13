@@ -41,9 +41,6 @@ void ipacc_stats_dump(struct ipacc_ctx *ctx)
 		  (unsigned long long)ctx->stats.bytes_non_tcp_wan2lan,
 		  (unsigned long long)ctx->stats.non_tcp_tx_drops);
 	ipacc_log(LOG_INFO, "Pacing: enabled");
-	ipacc_log(LOG_INFO, "TCP acceleration: negotiated=%llu fallback=%llu",
-		  (unsigned long long)ctx->stats.scps_tp_negotiated,
-		  (unsigned long long)ctx->stats.scps_tp_fallback);
 	ipacc_log(LOG_INFO, "MAC Pending: overflows: %llu",
 		  (unsigned long long)ctx->stats.mac_pending_overflow);
 	ipacc_log(LOG_INFO, "===========================");
