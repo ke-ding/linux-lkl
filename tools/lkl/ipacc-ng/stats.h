@@ -14,7 +14,7 @@ struct ipacc_stats {
 	uint64_t  bytes_non_tcp_lan2wan;
 	uint64_t  bytes_non_tcp_wan2lan;
 
-	uint64_t  mac_pending_overflow;
+	uint64_t  syn_pending_overflow;
 
 	uint64_t  non_tcp_tx_drops;
 

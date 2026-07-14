@@ -1,21 +1,21 @@
 /*
- * test_mac_pending.c — Integration test for classify ↔ MAC pending ↔ session
+ * test_syn_pending.c — Integration test for classify ↔ SYN pending ↔ session
  *
- * Validates the MAC pending flow from detailed design §3.1.6:
- *   LAN RX path: classify TCP SYN → mac_pending_store(src_mac, dst_mac)
- *   WAN RX path: classify TCP SYN-ACK → mac_pending_lookup → get original MACs
- *   After session connect: mac_pending_remove
+ * Validates the SYN pending flow from detailed design §3.1.6:
+ *   LAN RX path: classify TCP SYN → syn_pending_store(src_mac, dst_mac)
+ *   WAN RX path: classify TCP SYN-ACK → syn_pending_lookup → get original MACs
+ *   After session connect: syn_pending_remove
  *
  * Integration test cases (from test strategy plan §6):
  *   TC-E2E-001: Single-stream bidirectional transfer requires correct MAC
- *               address preservation through MAC pending table
+ *               address preservation through SYN pending table
  *
  * Cross-module verification:
  *   1. classify extracts MAC + 5-tuple from TCP SYN frame
- *   2. mac_pending correctly stores and retrieves MAC addresses by 5-tuple
+ *   2. syn_pending correctly stores and retrieves MAC addresses by 5-tuple
  *   3. Duplicate SYN updates timestamp (no new entry)
- *   4. mac_pending_timeout removes stale entries
- *   5. MAC pending overflow (>256 entries) handled correctly
+ *   4. syn_pending_timeout removes stale entries
+ *   5. SYN pending overflow (>256 entries) handled correctly
  */
 #include "test_common.h"
 #include "classify.h"
@@ -31,18 +31,18 @@ static void reset_test_time(void)
 /* ================================================================
  * IT-MP-001: classify TCP SYN → store MAC → lookup MAC by tuple
  *
- * Full MAC pending pipeline per design §3.1.6:
+ * Full SYN pending pipeline per design §3.1.6:
  *   classify_packet(SYN) → pkt_info{smac, dmac, tuple}
- *   → mac_pending_store(tuple, smac, dmac)
- *   → mac_pending_lookup(tuple) → returns original smac, dmac
+ *   → syn_pending_store(tuple, smac, dmac)
+ *   → syn_pending_lookup(tuple) → returns original smac, dmac
  * ================================================================ */
 
 TEST(test_classify_syn_store_lookup_mac)
 {
 	reset_test_time();
 
-	struct mac_pending_table tbl;
-	mac_pending_init(&tbl);
+	struct syn_pending_table tbl;
+	syn_pending_init(&tbl, 5000);
 
 	/* Build a TCP SYN frame */
 	uint8_t smac[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
@@ -58,11 +58,11 @@ TEST(test_classify_syn_store_lookup_mac)
 	struct pkt_info info;
 	classify_packet(frame, len, &info);
 
-	/* mac_pending_store with classify output */
-	mac_pending_store(&tbl, &info.tuple);
+	/* syn_pending_store with classify output */
+	syn_pending_store(&tbl, &info.tuple);
 	ASSERT_EQ(tbl.count, 1, "check");
 
-	/* mac_pending_lookup with same tuple */
+	/* syn_pending_lookup with same tuple */
 	// REMOVED: ASSERT_EQ(has_vlan, 0, "VLAN flag should not be set");
 
 	/* Verify MAC addresses match classify output after swap */
@@ -72,15 +72,15 @@ TEST(test_classify_syn_store_lookup_mac)
  * IT-MP-002: classify duplicate SYN → update timestamp (no new entry)
  *
  * Per design: when the same 5-tuple SYN arrives again,
- * MAC pending updates timestamp and MACs without creating a new entry.
+ * SYN pending updates timestamp and MACs without creating a new entry.
  * ================================================================ */
 
 TEST(test_classify_duplicate_syn_updates_mac_entry)
 {
 	reset_test_time();
 
-	struct mac_pending_table tbl;
-	mac_pending_init(&tbl);
+	struct syn_pending_table tbl;
+	syn_pending_init(&tbl, 5000);
 
 	uint8_t smac1[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x55};
 	uint8_t dmac1[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff};
@@ -93,7 +93,7 @@ TEST(test_classify_duplicate_syn_updates_mac_entry)
 
 	struct pkt_info info1;
 	classify_packet(frame1, len1, &info1);
-	mac_pending_store(&tbl, &info1.tuple);
+	syn_pending_store(&tbl, &info1.tuple);
 	ASSERT_EQ(tbl.count, 1, "check");
 
 	/* Second frame: same 5-tuple (retransmitted SYN), different MAC */
@@ -108,7 +108,7 @@ TEST(test_classify_duplicate_syn_updates_mac_entry)
 
 	struct pkt_info info2;
 	classify_packet(frame2, len2, &info2);
-	mac_pending_store(&tbl, &info2.tuple);
+	syn_pending_store(&tbl, &info2.tuple);
 
 	/* Count should still be 1 (duplicate SYN updates, doesn't add) */
 	ASSERT_EQ(tbl.count, 1, "check");
@@ -117,15 +117,15 @@ TEST(test_classify_duplicate_syn_updates_mac_entry)
 /* ================================================================
  * IT-MP-003: classify multiple distinct SYNs → multiple entries
  *
- * Different 5-tuples get independent MAC pending entries.
+ * Different 5-tuples get independent SYN pending entries.
  * ================================================================ */
 
 TEST(test_classify_multiple_distinct_syns_multiple_entries)
 {
 	reset_test_time();
 
-	struct mac_pending_table tbl;
-	mac_pending_init(&tbl);
+	struct syn_pending_table tbl;
+	syn_pending_init(&tbl, 5000);
 
 	/* Store 100 distinct entries */
 	for (int i = 0; i < 100; i++) {
@@ -142,24 +142,24 @@ TEST(test_classify_multiple_distinct_syns_multiple_entries)
 		struct pkt_info info;
 		classify_packet(frame, len, &info);
 
-		mac_pending_store(&tbl, &info.tuple);
+		syn_pending_store(&tbl, &info.tuple);
 	}
 
 	ASSERT_EQ(tbl.count, 100, "check");
 }
 
 /* ================================================================
- * IT-MP-004: mac_pending_timeout removes stale entries
+ * IT-MP-004: syn_pending_timeout removes stale entries
  *
- * Entries older than MAC_PENDING_TTL_MS (5000ms) should be removed.
+ * Entries older than SYN_PENDING_TTL_MS (5000ms) should be removed.
  * ================================================================ */
 
-TEST(test_mac_pending_timeout_removes_stale)
+TEST(test_syn_pending_timeout_removes_stale)
 {
 	reset_test_time();
 
-	struct mac_pending_table tbl;
-	mac_pending_init(&tbl);
+	struct syn_pending_table tbl;
+	syn_pending_init(&tbl, 5000);
 
 	/* Store 3 entries at different times */
 	uint8_t frame[1522];
@@ -176,7 +176,7 @@ TEST(test_mac_pending_timeout_removes_stale)
 
 		struct pkt_info info;
 		classify_packet(frame, len, &info);
-		mac_pending_store(&tbl, &info.tuple);
+		syn_pending_store(&tbl, &info.tuple);
 
 		/* Advance time so entries have different timestamps */
 		mock_time_advance_ms(1000);
@@ -199,24 +199,24 @@ TEST(test_mac_pending_timeout_removes_stale)
 	/* Now entry 2 age = 5001ms, all 3 should expire */
 
 	uint64_t now = ipacc_time_ms();
-	mac_pending_timeout(&tbl, now);
+	syn_pending_timeout(&tbl, now);
 
 	ASSERT_EQ(tbl.count, 0, "check");
 }
 
 /* ================================================================
- * IT-MP-005: mac_pending_remove after session connect
+ * IT-MP-005: syn_pending_remove after session connect
  *
- * Per design §3.1.6: after WAN connect completes,
- * mac_pending_remove is called to clean up the entry.
+ * Per design: after accept() creates a session,
+ * syn_pending_remove is called to clean up the entry.
  * ================================================================ */
 
-TEST(test_mac_pending_timeout_after_lookup)
+TEST(test_syn_pending_remove_after_connect)
 {
 	reset_test_time();
 
-	struct mac_pending_table tbl;
-	mac_pending_init(&tbl);
+	struct syn_pending_table tbl;
+	syn_pending_init(&tbl, 5000);
 
 	uint8_t smac[6] = {0xde, 0xad, 0xbe, 0xef, 0x00, 0x01};
 	uint8_t dmac[6] = {0xca, 0xfe, 0xba, 0xbe, 0x00, 0x02};
@@ -229,33 +229,31 @@ TEST(test_mac_pending_timeout_after_lookup)
 
 	struct pkt_info info;
 	classify_packet(frame, len, &info);
-	mac_pending_store(&tbl, &info.tuple);
+	syn_pending_store(&tbl, &info.tuple);
+	ASSERT_EQ(tbl.count, 1, "entry should be stored");
 
-	ASSERT_EQ(tbl.count, 1, "check");
-
-	/* Advance past timeout and evict */
-	mock_time_advance_ms(6000);
-	mac_pending_timeout(&tbl, ipacc_time_ms());
-	ASSERT_EQ(tbl.count, 0, "check");
-
-	/* Lookup should fail after eviction */
+	/* Simulate syn_pending_remove after session creation */
+	int ret = syn_pending_remove(&tbl, info.tuple.src_ip,
+				     info.tuple.src_port);
+	ASSERT_EQ(ret, 0, "remove should succeed");
+	ASSERT_EQ(tbl.count, 0, "entry should be removed");
 }
 
 /* ================================================================
- * IT-MP-006: MAC pending table overflow (MAC_PENDING_MAX = 256)
+ * IT-MP-006: SYN pending table overflow (SYN_PENDING_MAX = 256)
  *
  * Per design TC-ERR-012: overflow should return -1, count remains 256.
  * ================================================================ */
 
-TEST(test_mac_pending_table_overflow)
+TEST(test_syn_pending_table_overflow)
 {
 	reset_test_time();
 
-	struct mac_pending_table tbl;
-	mac_pending_init(&tbl);
+	struct syn_pending_table tbl;
+	syn_pending_init(&tbl, 5000);
 
 	/* Fill the table to capacity */
-	for (int i = 0; i < MAC_PENDING_MAX; i++) {
+	for (int i = 0; i < SYN_PENDING_MAX; i++) {
 		uint8_t smac[6] = {0x00, 0x11, 0x22, 0x33, 0x44, (uint8_t)(i & 0xff)};
 		uint8_t dmac[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, (uint8_t)((i >> 8) & 0xff)};
 		uint8_t frame[1522];
@@ -269,10 +267,10 @@ TEST(test_mac_pending_table_overflow)
 		struct pkt_info info;
 		classify_packet(frame, len, &info);
 
-		mac_pending_store(&tbl, &info.tuple);
+		syn_pending_store(&tbl, &info.tuple);
 	}
 
-	ASSERT_EQ(tbl.count, MAC_PENDING_MAX, "check");
+	ASSERT_EQ(tbl.count, SYN_PENDING_MAX, "check");
 
 	/* One more should fail */
 	uint8_t smac[6] = {0xff, 0xff, 0xff, 0xff, 0xff, 0xff};
@@ -287,22 +285,22 @@ TEST(test_mac_pending_table_overflow)
 	struct pkt_info info;
 	classify_packet(frame, len, &info);
 
-	mac_pending_store(&tbl, &info.tuple);
-	ASSERT_EQ(tbl.count, MAC_PENDING_MAX, "check");
+	syn_pending_store(&tbl, &info.tuple);
+	ASSERT_EQ(tbl.count, SYN_PENDING_MAX, "check");
 }
 
 /* ================================================================
- * IT-MP-007: VLAN-tagged frame MAC pending round-trip
+ * IT-MP-007: VLAN-tagged frame SYN pending round-trip
  *
- * VLAN information must survive the MAC pending/lookup round-trip.
+ * VLAN information must survive the SYN pending/lookup round-trip.
  * ================================================================ */
 
-TEST(test_vlan_mac_pending_round_trip)
+TEST(test_vlan_syn_pending_round_trip)
 {
 	reset_test_time();
 
-	struct mac_pending_table tbl;
-	mac_pending_init(&tbl);
+	struct syn_pending_table tbl;
+	syn_pending_init(&tbl, 5000);
 
 	/* Build a VLAN-tagged TCP SYN frame */
 	uint8_t frame[1522];
@@ -352,7 +350,7 @@ TEST(test_vlan_mac_pending_round_trip)
 	ASSERT_EQ(info.vlan_tci, 0x0064U, "VLAN TCI should match");
 
 	/* Store */
-	mac_pending_store(&tbl, &info.tuple);
+	syn_pending_store(&tbl, &info.tuple);
 
 	/* Lookup */
 	// REMOVED: ASSERT_EQ(out_vlan, 1, "check");
@@ -361,9 +359,9 @@ TEST(test_vlan_mac_pending_round_trip)
 }
 
 /* ================================================================
- * IT-MP-008: Non-SYN TCP does not affect MAC pending
+ * IT-MP-008: Non-SYN TCP does not affect SYN pending
  *
- * Only SYN packets trigger mac_pending_store; regular data packets
+ * Only SYN packets trigger syn_pending_store; regular data packets
  * should not create entries.
  * ================================================================ */
 
@@ -371,8 +369,8 @@ TEST(test_non_syn_tcp_does_not_create_mac_entry)
 {
 	reset_test_time();
 
-	struct mac_pending_table tbl;
-	mac_pending_init(&tbl);
+	struct syn_pending_table tbl;
+	syn_pending_init(&tbl, 5000);
 
 	/* Build a TCP ACK frame (non-SYN) */
 	uint8_t frame[1522];
@@ -391,9 +389,9 @@ TEST(test_non_syn_tcp_does_not_create_mac_entry)
 	ASSERT_EQ(info.pkt_type, PKT_TCP, "check");
 	ASSERT_FALSE(info.is_syn, "should not be SYN");
 
-	/* The integration contract: only SYN packets trigger mac_pending_store.
+	/* The integration contract: only SYN packets trigger syn_pending_store.
 	 * The classify result 'info.is_syn == false' should gate the store call.
-	 * The mac_pending table should have 0 entries. */
+	 * The syn_pending table should have 0 entries. */
 	ASSERT_EQ(tbl.count, 0, "check");
 }
 
@@ -404,15 +402,15 @@ TEST(test_non_syn_tcp_does_not_create_mac_entry)
 #undef main
 int main(void)
 {
-	printf("=== test_mac_pending (integration) ===\n\n");
+	printf("=== test_syn_pending (integration) ===\n\n");
 
 	RUN_TEST(test_classify_syn_store_lookup_mac);
 	RUN_TEST(test_classify_duplicate_syn_updates_mac_entry);
 	RUN_TEST(test_classify_multiple_distinct_syns_multiple_entries);
-	RUN_TEST(test_mac_pending_timeout_removes_stale);
-	RUN_TEST(test_mac_pending_timeout_after_lookup);
-	RUN_TEST(test_mac_pending_table_overflow);
-	RUN_TEST(test_vlan_mac_pending_round_trip);
+	RUN_TEST(test_syn_pending_timeout_removes_stale);
+	RUN_TEST(test_syn_pending_remove_after_connect);
+	RUN_TEST(test_syn_pending_table_overflow);
+	RUN_TEST(test_vlan_syn_pending_round_trip);
 	RUN_TEST(test_non_syn_tcp_does_not_create_mac_entry);
 
 	print_test_summary();

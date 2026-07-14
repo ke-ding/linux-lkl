@@ -192,8 +192,8 @@ TEST(test_stats_scps_tp_counters)
 		  "initial scps_tp_fallback should be 0");
 	ASSERT_EQ(ctx->stats.tx_stale_drop, 0ULL,
 		  "initial tx_stale_drop should be 0");
-	ASSERT_EQ(ctx->stats.mac_pending_overflow, 0ULL,
-		  "initial mac_pending_overflow should be 0");
+	ASSERT_EQ(ctx->stats.syn_pending_overflow, 0ULL,
+		  "initial syn_pending_overflow should be 0");
 
 	/* Simulate some events */
 	ctx->stats.scps_tp_negotiated = 5;
@@ -235,11 +235,11 @@ TEST(test_stats_struct_has_required_fields)
 	st.scps_tp_negotiated = 12;
 	st.scps_tp_fallback = 13;
 	st.tx_stale_drop = 14;
-	st.mac_pending_overflow = 15;
+	st.syn_pending_overflow = 15;
 
 	ASSERT_EQ(st.sessions_active, 1ULL, "sessions_active field");
 	ASSERT_EQ(st.sessions_established, 11ULL, "sessions_established field");
-	ASSERT_EQ(st.mac_pending_overflow, 15ULL, "mac_pending_overflow field");
+	ASSERT_EQ(st.syn_pending_overflow, 15ULL, "syn_pending_overflow field");
 }
 
 /* ================================================================

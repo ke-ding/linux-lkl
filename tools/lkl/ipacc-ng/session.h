@@ -39,11 +39,19 @@ struct sess_buf {
 	int       offset;
 };
 
-/* MAC pending entry */
-#define MAC_PENDING_MAX		256
-#define MAC_PENDING_TTL_MS	5000
+/*
+ * SYN pending table — stores the original 4-tuple of SYN packets so that
+ * proxy_accept() can recover the real destination after LKL's TCP hook
+ * rewrites it.  Entries are removed once a session is created; the
+ * timeout only fires for abandoned half-open connections.
+ */
+#define SYN_PENDING_MAX		256
 
-struct mac_pending_entry {
+/* Expiry threshold: RTT×8, floored at 5 s. */
+#define SYN_PENDING_EXPIRE_MS(_rtt_ms) \
+	(((_rtt_ms) * 8) > 5000 ? ((_rtt_ms) * 8) : 5000)
+
+struct syn_pending_entry {
 	uint32_t	  src_ip;
 	uint32_t	  dst_ip;
 	uint16_t	  src_port;
@@ -52,9 +60,10 @@ struct mac_pending_entry {
 	int		  used;
 };
 
-struct mac_pending_table {
-	struct mac_pending_entry  entries[MAC_PENDING_MAX];
+struct syn_pending_table {
+	struct syn_pending_entry  entries[SYN_PENDING_MAX];
 	int			  count;
+	int			  expire_ms;
 	struct lkl_mutex	 *lock;
 };
 
@@ -143,11 +152,13 @@ void session_buffer_reset(struct sess_buf *buf);
 void session_epoll_mod(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 		       int fd, uint32_t events);
 
-/* MAC pending table */
-void mac_pending_init(struct mac_pending_table *tbl);
-void mac_pending_destroy(struct mac_pending_table *tbl);
-int  mac_pending_store(struct mac_pending_table *tbl,
+/* SYN pending table — remembers the original 4-tuple of pending TCP SYNs */
+void syn_pending_init(struct syn_pending_table *tbl, int expire_ms);
+void syn_pending_destroy(struct syn_pending_table *tbl);
+int  syn_pending_store(struct syn_pending_table *tbl,
 		       const struct five_tuple *tuple);
-void mac_pending_timeout(struct mac_pending_table *tbl, uint64_t now);
+int  syn_pending_remove(struct syn_pending_table *tbl,
+			uint32_t src_ip, uint16_t src_port);
+void syn_pending_timeout(struct syn_pending_table *tbl, uint64_t now);
 
 #endif /* IPACC_SESSION_H */
