@@ -96,6 +96,16 @@ static void ipmac_upsert(struct ipmac_table *tbl, uint32_t ip,
 	 */
 	__sync_synchronize();
 	hlist_add_head(&e->hnode, &tbl->buckets[bucket]);
+	/*
+	 * Second full barrier: guarantee that hlist_add_head's internal
+	 * stores (n->next, h->first) are flushed from the store buffer
+	 * before this function returns.  On ARM, without this barrier a
+	 * concurrent ipmac_lookup reader may see the new head pointer
+	 * but a stale (NULL) next pointer, causing the hash-bucket walk
+	 * to terminate early and miss all entries that were already in
+	 * the bucket.
+	 */
+	__sync_synchronize();
 	tbl->count++;
 }
 
