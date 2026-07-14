@@ -1,5 +1,6 @@
 #include <stdlib.h>
 #include <string.h>
+#include <arpa/inet.h>
 #include <lkl_host.h>
 #include "ipmac.h"
 #include "main.h"
@@ -154,6 +155,49 @@ int ipmac_lookup(struct ipmac_table *tbl, uint32_t ip,
 		}
 	}
 
+	/* Miss: dump bucket contents for diagnosis */
+	{
+		uint32_t _ip = ntohl(ip);
+		struct ipmac_entry *d;
+		int n = 0;
+
+		ipacc_log(LOG_WARN,
+			  "ipmac miss: ip=%u.%u.%u.%u bucket=%u tbl_count=%d",
+			  (_ip >> 24) & 0xff, (_ip >> 16) & 0xff,
+			  (_ip >> 8) & 0xff, _ip & 0xff,
+			  bucket, tbl->count);
+
+		hlist_for_each_entry(d, &tbl->buckets[bucket], hnode) {
+			uint32_t dip = ntohl(d->ip);
+			ipacc_log(LOG_WARN,
+				  "  bucket[%u] #%d: ip=%u.%u.%u.%u mac=%02x:%02x:%02x:%02x:%02x:%02x",
+				  bucket, n,
+				  (dip >> 24) & 0xff, (dip >> 16) & 0xff,
+				  (dip >> 8) & 0xff, dip & 0xff,
+				  d->mac[0], d->mac[1], d->mac[2],
+				  d->mac[3], d->mac[4], d->mac[5]);
+			n++;
+		}
+		ipacc_log(LOG_WARN, "  bucket[%u] total=%d entries", bucket, n);
+
+		ipacc_log(LOG_WARN, "ipmac cache: clock_hand=%d",
+			  cache->clock_hand);
+		for (i = 0; i < IPMAC_CACHE_SIZE; i++) {
+			d = cache->e[i];
+			if (d) {
+				uint32_t dip = ntohl(d->ip);
+				ipacc_log(LOG_WARN,
+					  "  cache[%d] ref=%d ip=%u.%u.%u.%u",
+					  i, cache->ref[i],
+					  (dip >> 24) & 0xff,
+					  (dip >> 16) & 0xff,
+					  (dip >> 8) & 0xff, dip & 0xff);
+			} else {
+				ipacc_log(LOG_WARN,
+					  "  cache[%d] ref=%d empty", i, cache->ref[i]);
+			}
+		}
+	}
 	return 0;
 
 found:
