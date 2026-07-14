@@ -57,7 +57,7 @@ struct ipacc_ctx {
 	int			 wan_listen_fd;
 	int			 epoll_fd;
 	struct session_registry  sessions;
-	struct mac_pending_table mac_pending;
+	struct syn_pending_table syn_pending;
 	struct ipmac_table	 ipmac;
 
 	/* Derived BDP values (computed once in ipacc_init) */

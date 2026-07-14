@@ -338,16 +338,17 @@ void session_epoll_mod(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 		ipacc_log(LOG_WARN, "session_epoll_mod: epoll mod failed fd=%d", fd);
 }
 
-void mac_pending_init(struct mac_pending_table *tbl)
+void syn_pending_init(struct syn_pending_table *tbl, int expire_ms)
 {
 	memset(tbl->entries, 0, sizeof(tbl->entries));
 	tbl->count = 0;
+	tbl->expire_ms = expire_ms;
 	tbl->lock = lkl_mutex_alloc(0);
 	if (!tbl->lock)
-		ipacc_log(LOG_ERR, "mac_pending: lkl_mutex_alloc failed");
+		ipacc_log(LOG_ERR, "syn_pending: mutex_alloc failed");
 }
 
-void mac_pending_destroy(struct mac_pending_table *tbl)
+void syn_pending_destroy(struct syn_pending_table *tbl)
 {
 	if (tbl->lock) {
 		lkl_mutex_free(tbl->lock);
@@ -355,7 +356,7 @@ void mac_pending_destroy(struct mac_pending_table *tbl)
 	}
 }
 
-int mac_pending_store(struct mac_pending_table *tbl,
+int syn_pending_store(struct syn_pending_table *tbl,
 		      const struct five_tuple *tuple)
 {
 	int i;
@@ -363,7 +364,7 @@ int mac_pending_store(struct mac_pending_table *tbl,
 
 	lkl_mutex_lock(tbl->lock);
 
-	for (i = 0; i < MAC_PENDING_MAX; i++) {
+	for (i = 0; i < SYN_PENDING_MAX; i++) {
 		if (!tbl->entries[i].used) {
 			if (free_slot < 0)
 				free_slot = i;
@@ -390,7 +391,7 @@ int mac_pending_store(struct mac_pending_table *tbl,
 		}
 	}
 
-	if (free_slot < 0 || tbl->count >= MAC_PENDING_MAX) {
+	if (free_slot < 0 || tbl->count >= SYN_PENDING_MAX) {
 		lkl_mutex_unlock(tbl->lock);
 		return -1;
 	}
@@ -407,17 +408,41 @@ int mac_pending_store(struct mac_pending_table *tbl,
 	return 0;
 }
 
-void mac_pending_timeout(struct mac_pending_table *tbl, uint64_t now)
+int syn_pending_remove(struct syn_pending_table *tbl,
+		       uint32_t src_ip, uint16_t src_port)
 {
 	int i;
 
 	lkl_mutex_lock(tbl->lock);
 
-	for (i = 0; i < MAC_PENDING_MAX; i++) {
+	for (i = 0; i < SYN_PENDING_MAX; i++) {
 		if (!tbl->entries[i].used)
 			continue;
 
-		if (now - tbl->entries[i].timestamp > MAC_PENDING_TTL_MS) {
+		if (tbl->entries[i].src_ip == src_ip &&
+		    tbl->entries[i].src_port == src_port) {
+			tbl->entries[i].used = 0;
+			tbl->count--;
+			lkl_mutex_unlock(tbl->lock);
+			return 0;
+		}
+	}
+
+	lkl_mutex_unlock(tbl->lock);
+	return -1;
+}
+
+void syn_pending_timeout(struct syn_pending_table *tbl, uint64_t now)
+{
+	int i;
+
+	lkl_mutex_lock(tbl->lock);
+
+	for (i = 0; i < SYN_PENDING_MAX; i++) {
+		if (!tbl->entries[i].used)
+			continue;
+
+		if (now - tbl->entries[i].timestamp > tbl->expire_ms) {
 			tbl->entries[i].used = 0;
 			tbl->count--;
 		}

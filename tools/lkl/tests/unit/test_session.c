@@ -423,26 +423,25 @@ TEST(test_session_free_releases_resources)
 }
 
 /* ================================================================
- * MAC pending table tests (FR-2.5 MAC preservation)
+ * SYN pending table tests
  * ================================================================ */
 
-TEST(test_mac_pending_store_and_lookup)
+TEST(test_syn_pending_store)
 {
-	struct mac_pending_table tbl;
+	struct syn_pending_table tbl;
 	struct five_tuple tuple;
 
-	mac_pending_init(&tbl);
+	syn_pending_init(&tbl, 5000);
 
 	tuple.src_ip = 0x0a000001;
 	tuple.dst_ip = 0x0a000002;
 	tuple.src_port = 12345;
 	tuple.dst_port = 80;
 
-	int ret = mac_pending_store(&tbl, &tuple);
-	ASSERT_EQ(ret, 0, "mac_pending_store should succeed");
+	int ret = syn_pending_store(&tbl, &tuple);
+	ASSERT_EQ(ret, 0, "syn_pending_store should succeed");
 	ASSERT_EQ(tbl.count, 1, "table count should be 1");
 
-	/* Verify entry was stored by checking 4-tuple match */
 	ASSERT_EQ(tbl.entries[0].src_ip, tuple.src_ip,
 		  "stored src_ip should match");
 	ASSERT_EQ(tbl.entries[0].dst_ip, tuple.dst_ip,
@@ -453,94 +452,92 @@ TEST(test_mac_pending_store_and_lookup)
 		  "stored dst_port should match");
 	ASSERT_EQ(tbl.entries[0].used, 1, "entry should be marked used");
 
-	mac_pending_destroy(&tbl);
+	syn_pending_destroy(&tbl);
 }
 
-TEST(test_mac_pending_timeout_eviction)
+TEST(test_syn_pending_timeout)
 {
-	struct mac_pending_table tbl;
+	struct syn_pending_table tbl;
 	struct five_tuple tuple;
 
 	reset_test_time();
-	mac_pending_init(&tbl);
+	syn_pending_init(&tbl, 5000);
 
 	tuple.src_ip = 0x0a000001;
 	tuple.dst_ip = 0x0a000002;
 	tuple.src_port = 12345;
 	tuple.dst_port = 80;
 
-	mac_pending_store(&tbl, &tuple);
+	syn_pending_store(&tbl, &tuple);
 	ASSERT_EQ(tbl.count, 1, "count should be 1 after store");
 
-	/* Advance past timeout and evict */
-	mock_time_advance_ms(6000);
-	mac_pending_timeout(&tbl, ipacc_time_ms());
+	/* Advance past expire_ms */
+	mock_time_advance_ms(5001);
+	syn_pending_timeout(&tbl, ipacc_time_ms());
 	ASSERT_EQ(tbl.count, 0, "count should be 0 after timeout eviction");
-
-	/* Verify entry is now unused */
 	ASSERT_EQ(tbl.entries[0].used, 0, "entry should be marked unused");
 
-	mac_pending_destroy(&tbl);
+	syn_pending_destroy(&tbl);
 }
 
-TEST(test_mac_pending_timeout)
+TEST(test_syn_pending_remove)
 {
-	struct mac_pending_table tbl;
+	struct syn_pending_table tbl;
 	struct five_tuple tuple;
 
-	reset_test_time();
-	mac_pending_init(&tbl);
+	syn_pending_init(&tbl, 5000);
 
 	tuple.src_ip = 0x0a000001;
 	tuple.dst_ip = 0x0a000002;
 	tuple.src_port = 12345;
 	tuple.dst_port = 80;
 
-	mac_pending_store(&tbl, &tuple);
+	syn_pending_store(&tbl, &tuple);
 	ASSERT_EQ(tbl.count, 1, "entry should be stored");
 
-	/* Advance time past TTL (5000ms) */
-	mock_time_advance_ms(6000);
+	int ret = syn_pending_remove(&tbl, 0x0a000001, 12345);
+	ASSERT_EQ(ret, 0, "remove should succeed");
+	ASSERT_EQ(tbl.count, 0, "count should be 0 after remove");
+	ASSERT_EQ(tbl.entries[0].used, 0, "entry should be marked unused");
 
-	mac_pending_timeout(&tbl, ipacc_time_ms());
-	ASSERT_EQ(tbl.count, 0, "entry should be removed after TTL expiry");
+	/* Removing non-existent entry */
+	ret = syn_pending_remove(&tbl, 0x0a000099, 9999);
+	ASSERT_EQ(ret, -1, "remove should fail for non-existent entry");
 
-	mac_pending_destroy(&tbl);
+	syn_pending_destroy(&tbl);
 }
 
-TEST(test_mac_pending_overflow)
+TEST(test_syn_pending_overflow)
 {
 	/*
-	 * TC-ERR-012: MAC_PENDING_MAX overflow
+	 * TC-ERR-012: SYN_PENDING_MAX overflow
 	 * Fill all 256 slots and verify the 257th store fails.
 	 */
-	struct mac_pending_table tbl;
+	struct syn_pending_table tbl;
 
-	mac_pending_init(&tbl);
+	syn_pending_init(&tbl, 5000);
 
-
-	for (int i = 0; i < MAC_PENDING_MAX; i++) {
+	for (int i = 0; i < SYN_PENDING_MAX; i++) {
 		struct five_tuple tuple;
 		tuple.src_ip = 0x0a000001;
 		tuple.dst_ip = 0x0a000002;
 		tuple.src_port = (uint16_t)(10000 + i);
 		tuple.dst_port = 80;
 
-		int ret = mac_pending_store(&tbl, &tuple);
-		ASSERT_EQ(ret, 0, "mac_pending_store should succeed up to limit");
+		int ret = syn_pending_store(&tbl, &tuple);
+		ASSERT_EQ(ret, 0, "syn_pending_store should succeed up to limit");
 	}
 
-	ASSERT_EQ(tbl.count, MAC_PENDING_MAX, "table should be full");
+	ASSERT_EQ(tbl.count, SYN_PENDING_MAX, "table should be full");
 
-	/* One more - should overflow */
 	struct five_tuple overflow_tuple;
 	overflow_tuple.src_ip = 0x0a000001;
 	overflow_tuple.dst_ip = 0x0a000002;
 	overflow_tuple.src_port = 65535;
 	overflow_tuple.dst_port = 80;
 
-	int ret = mac_pending_store(&tbl, &overflow_tuple);
-	ASSERT_NEQ(ret, 0, "mac_pending_store should fail when table is full");
+	int ret = syn_pending_store(&tbl, &overflow_tuple);
+	ASSERT_NEQ(ret, 0, "syn_pending_store should fail when table is full");
 }
 
 /* ================================================================
@@ -742,11 +739,11 @@ int main(void)
 	/* TC-SESS-006: Free / cleanup */
 	RUN_TEST(test_session_free_releases_resources);
 
-	/* MAC pending table */
-	RUN_TEST(test_mac_pending_store_and_lookup);
-	RUN_TEST(test_mac_pending_timeout_eviction);
-	RUN_TEST(test_mac_pending_timeout);
-	RUN_TEST(test_mac_pending_overflow);
+	/* SYN pending table */
+	RUN_TEST(test_syn_pending_store);
+	RUN_TEST(test_syn_pending_timeout);
+	RUN_TEST(test_syn_pending_remove);
+	RUN_TEST(test_syn_pending_overflow);
 
 	/* TC-SESS-002: Connection timeout */
 	RUN_TEST(test_session_connect_timeout_cleans_expired);

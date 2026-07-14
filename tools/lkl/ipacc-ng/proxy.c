@@ -55,7 +55,7 @@ static int proxy_drain_buffer(struct ipacc_ctx *ctx,
 static void proxy_close_session(struct ipacc_ctx *ctx,
 				struct ipacc_session *sess);
 static int proxy_make_nonblocking(int fd);
-static int mac_pending_lookup_by_src(struct mac_pending_table *tbl,
+static int syn_pending_lookup(struct syn_pending_table *tbl,
 				     uint32_t src_ip, uint16_t src_port,
 				     uint32_t *dst_ip, uint16_t *dst_port);
 
@@ -71,11 +71,11 @@ static int proxy_make_nonblocking(int fd)
 }
 
 /*
- * Look up MAC pending table by source IP and source port only.
+ * Look up SYN pending table by source IP and source port only.
  * Called at accept time after dst has been rewritten to LKL_INADDR_ANY:0;
  * retrieves the original destination address.
  */
-static int mac_pending_lookup_by_src(struct mac_pending_table *tbl,
+static int syn_pending_lookup(struct syn_pending_table *tbl,
 				     uint32_t src_ip, uint16_t src_port,
 				     uint32_t *dst_ip, uint16_t *dst_port)
 {
@@ -83,8 +83,8 @@ static int mac_pending_lookup_by_src(struct mac_pending_table *tbl,
 
 	lkl_mutex_lock(tbl->lock);
 
-	for (i = 0; i < MAC_PENDING_MAX; i++) {
-		struct mac_pending_entry *e = &tbl->entries[i];
+	for (i = 0; i < SYN_PENDING_MAX; i++) {
+		struct syn_pending_entry *e = &tbl->entries[i];
 
 		if (!e->used)
 			continue;
@@ -291,7 +291,7 @@ void wan_tcp_info_dump(int fd, struct ipacc_ctx *ctx)
  * lkl_proxy_init - Initialize the TCP proxy engine.
  *
  * Creates the epoll fd, LAN and WAN transparent listen sockets,
- * and initializes the session and MAC pending registries.
+ * and initializes the session and SYN pending registries.
  */
 int lkl_proxy_init(struct ipacc_ctx *ctx)
 {
@@ -599,8 +599,9 @@ int lkl_proxy_init(struct ipacc_ctx *ctx)
 	/* Initialize session registry */
 	session_registry_init(&ctx->sessions, ctx->cfg.tcp.max_sessions);
 
-	/* Initialize MAC pending table */
-	mac_pending_init(&ctx->mac_pending);
+	/* Initialize SYN pending table */
+	syn_pending_init(&ctx->syn_pending,
+			 SYN_PENDING_EXPIRE_MS(ctx->cfg.qdisc.wan_rtt_ms));
 
 	/* Initialize IP->MAC mapping table */
 	ipmac_table_init(&ctx->ipmac);
@@ -616,7 +617,7 @@ int lkl_proxy_init(struct ipacc_ctx *ctx)
  * proxy_accept - Handle new connection on a transparent listen socket.
  *
  * Accepts TCP1 (on LAN for gw1 or on WAN for gw2), recovers the original
- * destination from the MAC pending table, allocates a session, and initiates
+ * destination from the SYN pending table, allocates a session, and initiates
  * the peer connection via proxy_connect().
  *
  * State transition: none -> SESS_ACCEPTING -> (proxy_connect) SESS_CONNECTING
@@ -654,7 +655,7 @@ static int proxy_accept(struct ipacc_ctx *ctx, int listen_fd)
 		  orig_src_ip, ntohs(orig_src_port));
 
 	/* Get local address (dummy LKL_INADDR_ANY:0 after TCP hook rewrite).
-	 * The actual destination is recovered from the MAC pending table.
+	 * The actual destination is recovered from the SYN pending table.
 	 */
 	(void)lkl_sys_getsockname(new_fd, (struct lkl_sockaddr *)&local_addr,
 			    &local_addrlen);
@@ -665,13 +666,13 @@ static int proxy_accept(struct ipacc_ctx *ctx, int listen_fd)
 	else
 		role = ACCEPT_ON_WAN;
 
-	/* Recover original destination from MAC pending table */
-	ret = mac_pending_lookup_by_src(&ctx->mac_pending, orig_src_ip,
+	/* Recover original destination from SYN pending table */
+	ret = syn_pending_lookup(&ctx->syn_pending, orig_src_ip,
 					orig_src_port, &orig_dst_ip,
 					&orig_dst_port);
 	if (ret < 0) {
 		ipacc_log(LOG_WARN,
-			  "MAC pending lookup failed: src=%08x:%d role=%d",
+			  "SYN pending lookup failed: src=%08x:%d role=%d",
 			  orig_src_ip, ntohs(orig_src_port), role);
 		lkl_sys_close(new_fd);
 		return -1;
@@ -698,6 +699,11 @@ static int proxy_accept(struct ipacc_ctx *ctx, int listen_fd)
 
 	sess->create_time = ipacc_time_ms();
 	sess->last_activity = sess->create_time;
+
+	/* Session created: remove the SYN pending entry immediately.
+	 * The ipmac table (populated on SYN RX) provides MAC addresses
+	 * for data packets independently of this table. */
+	syn_pending_remove(&ctx->syn_pending, orig_src_ip, orig_src_port);
 
 	if (role == ACCEPT_ON_LAN) {
 		/* gw1: accepted fd is LAN side */
@@ -1352,7 +1358,7 @@ static void proxy_close_session(struct ipacc_ctx *ctx,
  * 1. epoll_wait with 100ms timeout
  * 2. For each event: listen_fd -> proxy_accept, session fd -> proxy_handle_session_event
  * 3. Run session_timeout_scan for connect and keepalive timeouts
- * 4. Run mac_pending_timeout for expired entries
+ * 4. Run syn_pending_timeout for expired entries
  *
  * Returns number of events processed, or negative on error.
  */
@@ -1414,7 +1420,7 @@ int lkl_proxy_poll(struct ipacc_ctx *ctx)
 		uint64_t now = ipacc_time_ms();
 
 		session_timeout_scan(ctx, ctx->cfg.tcp.connect_timeout_ms);
-		mac_pending_timeout(&ctx->mac_pending, now);
+		syn_pending_timeout(&ctx->syn_pending, now);
 	}
 
 	return processed;
@@ -1428,7 +1434,7 @@ int lkl_proxy_poll(struct ipacc_ctx *ctx)
  * 3. Close epoll fd
  *
  * NOTE: ipmac_table_destroy, session_registry_destroy, and
- * mac_pending_destroy are called from ipacc_shutdown() AFTER
+ * syn_pending_destroy are called from ipacc_shutdown() AFTER
  * lkl_sys_halt(), because adapter_tx / adapter_rx may access
  * these tables while LKL is still alive.
  */
@@ -1501,7 +1507,7 @@ void lkl_proxy_shutdown(struct ipacc_ctx *ctx)
 
 	/*
 	 * NOTE: ipmac_table_destroy, session_registry_destroy, and
-	 * mac_pending_destroy are now called from ipacc_shutdown()
+	 * syn_pending_destroy are now called from ipacc_shutdown()
 	 * AFTER lkl_sys_halt(), because adapter_tx / adapter_rx
 	 * may access these tables while LKL is still alive.
 	 */

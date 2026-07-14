@@ -887,12 +887,12 @@ void ipacc_shutdown(struct ipacc_ctx *ctx)
 	 * 6. Destroy tables that adapter callbacks may access.
 	 *    Must happen AFTER lkl_sys_halt() — while LKL is alive,
 	 *    adapter_tx / adapter_rx can fire and access ipmac,
-	 *    mac_pending, and session_registry.  Destroying them
+	 *    syn_pending, and session_registry.  Destroying them
 	 *    before halting causes use-after-free and SIGSEGV.
 	 */
 	ipmac_table_destroy(&ctx->ipmac);
 	session_registry_destroy(&ctx->sessions);
-	mac_pending_destroy(&ctx->mac_pending);
+	syn_pending_destroy(&ctx->syn_pending);
 
 
 	/* 8. Destroy netio backends (poll threads already exited) */

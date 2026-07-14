@@ -32,7 +32,7 @@ MODULE_OBJS += $(MODULE_OBJ_DIR)/$(IPACC_DIR)/stats.o
 
 # Integration test targets
 INTEG_TARGETS  = test_classify_session
-INTEG_TARGETS += test_mac_pending
+INTEG_TARGETS += test_syn_pending
 INTEG_TARGETS += test_session_rate
 INTEG_TARGETS += test_data_path
 INTEG_TARGETS += test_classify_adapter
@@ -55,8 +55,8 @@ test_classify_session: test_classify_session.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/cl
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/config.o \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o $(LDFLAGS)
 
-# test_mac_pending: classify + MAC pending integration
-test_mac_pending: test_mac_pending.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
+# test_syn_pending: classify + MAC pending integration
+test_syn_pending: test_syn_pending.c $(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o $(MODULE_OBJ_DIR)/$(IPACC_DIR)/log.o
 	$(CC) $(CFLAGS) $(INCLUDES) -o $@ $< \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/classify.o \
 		$(MODULE_OBJ_DIR)/$(IPACC_DIR)/session.o \

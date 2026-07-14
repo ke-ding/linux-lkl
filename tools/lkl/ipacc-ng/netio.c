@@ -250,13 +250,13 @@ static int adapter_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 					     info.vlan_tci);
 
 				/* Store 5-tuple in pending for proxy_accept dst recovery */
-				ret = mac_pending_store(&adp->ctx->mac_pending,
+				ret = syn_pending_store(&adp->ctx->syn_pending,
 							&info.tuple);
 				if (ret < 0) {
 					uint32_t _sip = ntohl(info.tuple.src_ip);
 					uint32_t _dip = ntohl(info.tuple.dst_ip);
 					ipacc_log(LOG_WARN, "rx TCP SYN: "
-						  "mac_pending_store failed ret=%d "
+						  "syn_pending_store failed ret=%d "
 						  "%u.%u.%u.%u:%u -> "
 						  "%u.%u.%u.%u:%u",
 						  ret,
@@ -268,7 +268,7 @@ static int adapter_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 						  (_dip >> 16) & 0xff,
 						  (_dip >> 8) & 0xff, _dip & 0xff,
 						  ntohs(info.tuple.dst_port));
-					adp->ctx->stats.mac_pending_overflow++;
+					adp->ctx->stats.syn_pending_overflow++;
 					return 0;  /* Drop SYN - no room */
 				}
 			}

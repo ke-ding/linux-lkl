@@ -42,7 +42,7 @@ void ipacc_stats_dump(struct ipacc_ctx *ctx)
 		  (unsigned long long)ctx->stats.non_tcp_tx_drops);
 	ipacc_log(LOG_INFO, "Pacing: enabled");
 	ipacc_log(LOG_INFO, "MAC Pending: overflows: %llu",
-		  (unsigned long long)ctx->stats.mac_pending_overflow);
+		  (unsigned long long)ctx->stats.syn_pending_overflow);
 	if (ctx->cfg.tunnel.enabled) {
 		ipacc_log(LOG_INFO,
 			  "UDP Tunnel: tx=%llu rx=%llu drops: short=%llu bad=%llu",
