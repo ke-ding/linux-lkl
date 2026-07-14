@@ -6,6 +6,7 @@
 
 struct ipacc_cfg_log {
 	int   level;
+	int   dedup_level;	/* dedup threshold: messages <= this level are deduped */
 	char  path[256];
 };
 
