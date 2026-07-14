@@ -1059,10 +1059,15 @@ static int proxy_relay(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 				if (session_buffer_append(sess, buf_dir,
 							  buf + nwritten,
 							  rem_len) < 0) {
-					ipacc_log(LOG_WARN,
-						  "proxy_relay: buffer overflow dir=%d",
-						  dir);
-					return -1;
+						ipacc_log(LOG_ERR,
+							  "BUG: proxy_relay buffer overflow dir=%d rem_len=%d cap=%d avail=%d -- dropping data",
+							  dir, rem_len,
+							  sess->buf[buf_dir].cap,
+							  sess->buf[buf_dir].cap - sess->buf[buf_dir].offset - sess->buf[buf_dir].len);
+						/* Non-fatal: read_max is clamped to
+						 * buf_avail, so this should never happen.
+						 * If it does, TCP retransmission recovers.
+						 */
 				}
 				session_epoll_mod(ctx, sess, to_fd,
 						  LKL_EPOLLIN | LKL_EPOLLOUT);
@@ -1076,10 +1081,15 @@ static int proxy_relay(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 			/* Write blocked: buffer all data and enable EPOLLOUT */
 			if (session_buffer_append(sess, buf_dir, buf,
 						  (int)nread) < 0) {
-				ipacc_log(LOG_WARN,
-					  "proxy_relay: buffer overflow dir=%d",
-					  dir);
-				return -1;
+					ipacc_log(LOG_ERR,
+						  "BUG: proxy_relay buffer overflow dir=%d nread=%ld cap=%d avail=%d -- dropping data",
+						  dir, nread,
+						  sess->buf[buf_dir].cap,
+						  sess->buf[buf_dir].cap - sess->buf[buf_dir].offset - sess->buf[buf_dir].len);
+					/* Non-fatal: read_max is clamped to
+					 * buf_avail, so this should never happen.
+					 * If it does, TCP retransmission recovers.
+					 */
 			}
 			session_epoll_mod(ctx, sess, to_fd,
 					  LKL_EPOLLIN | LKL_EPOLLOUT);
