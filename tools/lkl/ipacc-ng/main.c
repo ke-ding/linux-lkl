@@ -911,7 +911,8 @@ int main(int argc, char **argv)
 	}
 
 	/* 4. Initialize logging */
-	ipacc_log_init(g_ctx->cfg.log.level, g_ctx->cfg.log.path);
+	ipacc_log_init(g_ctx->cfg.log.level, g_ctx->cfg.log.dedup_level,
+		       g_ctx->cfg.log.path);
 
 	/* 5. Register signal handlers */
 	if (ipacc_sig_init() < 0) {

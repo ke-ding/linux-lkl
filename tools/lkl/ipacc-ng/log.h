@@ -1,12 +1,13 @@
 #ifndef IPACC_LOG_H
 #define IPACC_LOG_H
 
+#define LOG_TRACE	(-1)
 #define LOG_DEBUG	0
 #define LOG_INFO	1
 #define LOG_WARN	2
 #define LOG_ERR		3
 
-void ipacc_log_init(int level, const char *path);
+void ipacc_log_init(int level, int dedup_level, const char *path);
 
 /* logging macro */
 #define ipacc_log(level, fmt, ...) \

@@ -6,13 +6,31 @@
 #include <lkl_host.h>
 #include "log.h"
 
+/* Dedup: flush a "repeated N times" summary after this many seconds
+ * or after this many suppressed duplicates, whichever comes first.
+ * Messages at or below log_dedup_level are deduplicated by (file, line).
+ * Higher levels (WARN, ERR) are always emitted in full by default.
+ */
+#define DEDUP_INTERVAL_S  30
+#define DEDUP_FLUSH_COUNT 1000
+
 static FILE *log_fp;
 static int log_level = LOG_INFO;
+static int log_dedup_level = LOG_WARN;
 static struct lkl_mutex *log_lock;
 
-void ipacc_log_init(int level, const char *path)
+/* Dedup state keyed by (file, line) */
+static struct {
+	const char *file;
+	int         line;
+	int         count;       /* suppressed count since last emit */
+	uint64_t    first_ms;    /* timestamp of first suppressed occurrence */
+} dedup;
+
+void ipacc_log_init(int level, int dedup_level, const char *path)
 {
 	log_level = level;
+	log_dedup_level = dedup_level;
 	log_lock = lkl_host_ops.mutex_alloc(1);
 	if (!log_lock)
 		fprintf(stderr, "ipacc-log: mutex_alloc failed, logging disabled\n");
@@ -26,6 +44,61 @@ void ipacc_log_init(int level, const char *path)
 	} else {
 		log_fp = stderr;
 	}
+
+	memset(&dedup, 0, sizeof(dedup));
+}
+
+/*
+ * Flush any pending dedup summary before emitting a different message.
+ * Must be called with log_lock held.
+ */
+static void dedup_flush_locked(void)
+{
+	if (dedup.count <= 0)
+		return;
+
+	fprintf(log_fp, "    ... last message repeated %d time(s) ...\n",
+		dedup.count);
+	dedup.file  = NULL;
+	dedup.line  = 0;
+	dedup.count = 0;
+}
+
+/*
+ * Check if this message should be suppressed.
+ * Returns 1 if suppressed (caller should NOT emit), 0 if should emit.
+ * Must be called with log_lock held.
+ */
+static int dedup_try_suppress_locked(const char *file, int line,
+				     uint64_t now_ms)
+{
+	int same = (dedup.file == file && dedup.line == line);
+
+	if (!same) {
+		/* Different message: flush old summary, start fresh */
+		dedup_flush_locked();
+		dedup.file  = file;
+		dedup.line  = line;
+		dedup.count = 0;
+		dedup.first_ms = now_ms;
+		return 0; /* emit this one */
+	}
+
+	/* Same message: first occurrence already emitted. */
+	dedup.count++;
+
+	if (dedup.count >= DEDUP_FLUSH_COUNT ||
+	    now_ms - dedup.first_ms >= DEDUP_INTERVAL_S * 1000ULL) {
+		/* Flush summary and reset */
+		dedup_flush_locked();
+		dedup.file  = file;
+		dedup.line  = line;
+		dedup.count = 0;
+		dedup.first_ms = now_ms;
+		return 0; /* emit this occurrence as representative */
+	}
+
+	return 1; /* suppressed */
 }
 
 void _ipacc_log(int level, const char *file, int line, const char *fmt, ...)
@@ -61,6 +134,7 @@ void _ipacc_log(int level, const char *file, int line, const char *fmt, ...)
 
 	const char *level_str;
 	switch (level) {
+	case LOG_TRACE: level_str = "TRACE"; break;
 	case LOG_DEBUG: level_str = "DEBUG"; break;
 	case LOG_INFO:  level_str = "INFO";  break;
 	case LOG_WARN:  level_str = "WARN";  break;
@@ -69,6 +143,14 @@ void _ipacc_log(int level, const char *file, int line, const char *fmt, ...)
 	}
 
 	lkl_host_ops.mutex_lock(lock);
+
+	/* Dedup: suppress messages at or below the configured dedup level */
+	if (level <= log_dedup_level) {
+		if (dedup_try_suppress_locked(file, line, now_ms)) {
+			lkl_host_ops.mutex_unlock(lock);
+			return; /* suppressed */
+		}
+	}
 
 	fprintf(log_fp, "%s [%s] %s:%d: ", time_buf, level_str, file, line);
 	va_start(ap, fmt);

@@ -67,6 +67,8 @@ static char *trim(char *str)
 /* Convert a string log level name to its numeric constant */
 static int parse_log_level(const char *str)
 {
+	if (!strcmp(str, "trace"))
+		return LOG_TRACE;
 	if (!strcmp(str, "debug"))
 		return LOG_DEBUG;
 	if (!strcmp(str, "info"))
@@ -143,6 +145,8 @@ static void set_defaults(struct ipacc_cfg *cfg)
 
 	/* Logging defaults */
 	cfg->log.level = LOG_INFO;
+	cfg->log.dedup_level = LOG_INFO;	/* dedup TRACE, DEBUG, INFO;
+					   WARN and ERR always emitted */
 	cfg->log.path[0] = '\0';	/* stderr */
 
 	/* Qdisc defaults */
@@ -280,6 +284,14 @@ int ipacc_cfg_load_file(struct ipacc_cfg *cfg, const char *path)
 			else
 				fprintf(stderr,
 					"config:%d: bad log_level '%s'\n",
+					lineno, value);
+		} else if (!strcmp(key, "log_dedup_level")) {
+			lvl = parse_log_level(value);
+			if (lvl >= 0)
+				cfg->log.dedup_level = lvl;
+			else
+				fprintf(stderr,
+					"config:%d: bad log_dedup_level '%s'\n",
 					lineno, value);
 		} else if (!strcmp(key, "log_file")) {
 			strncpy(cfg->log.path, value,

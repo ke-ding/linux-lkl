@@ -212,14 +212,14 @@ static int adapter_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 
 	ptype = classify_packet(pkt, pkt_len, &info);
 
-	ipacc_log(LOG_DEBUG, "rx pkt: ptype=%d len=%d role=%s",
+	ipacc_log(LOG_TRACE, "rx pkt: ptype=%d len=%d role=%s",
 		  ptype, pkt_len,
 		  adp->role == NETIO_ROLE_LAN ? "LAN" : "WAN");
 
 	if (!adp->ctx->cfg.forward_only && ptype == PKT_TCP) {
 		uint32_t _s = ntohl(info.tuple.src_ip);
 		uint32_t _d = ntohl(info.tuple.dst_ip);
-		ipacc_log(LOG_DEBUG, "rx TCP: %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u syn=%d len=%d role=%s",
+		ipacc_log(LOG_TRACE, "rx TCP: %u.%u.%u.%u:%u -> %u.%u.%u.%u:%u syn=%d len=%d role=%s",
 			  (_s >> 24) & 0xff, (_s >> 16) & 0xff, (_s >> 8) & 0xff, _s & 0xff,
 			  ntohs(info.tuple.src_port),
 			  (_d >> 24) & 0xff, (_d >> 16) & 0xff, (_d >> 8) & 0xff, _d & 0xff,
