@@ -140,7 +140,8 @@ void session_hash_remove(struct session_registry *reg,
 /* Timeout scan */
 struct ipacc_ctx;
 void session_timeout_scan(struct ipacc_ctx *ctx,
-			  int connect_timeout_ms);
+			  int connect_timeout_ms,
+			  int half_close_timeout_ms);
 
 /* Buffer operations */
 int  session_buffer_append(struct ipacc_session *sess, int dir,
