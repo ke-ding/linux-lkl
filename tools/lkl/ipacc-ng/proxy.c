@@ -1104,15 +1104,31 @@ static int proxy_relay(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 	}
 
 	if (nread == 0) {
-		/* EOF from from_fd: half-close peer */
+		int other_dir = (dir == DIR_LAN2WAN) ? DIR_WAN2LAN : DIR_LAN2WAN;
+		uint32_t from_events = 0;
+
 		ipacc_log(LOG_DEBUG,
 			  "proxy_relay: EOF from fd=%d, shutting down to_fd=%d",
 			  from_fd, to_fd);
 
 		(void)lkl_sys_shutdown(to_fd, SHUT_WR);
 
-		/* Remove EPOLLIN from from_fd (no more data coming) */
-		session_epoll_mod(ctx, sess, from_fd, 0);
+		/* If the other direction's buffer still has data,
+		 * from_fd may be the write target for its drain.
+		 * Keep EPOLLOUT so the drain can complete; otherwise
+		 * the peer fd stays stuck with EPOLLIN disabled
+		 * (by backpressure) and never detects the reverse FIN.
+		 */
+		if (sess->buf[other_dir].len > 0)
+			from_events |= LKL_EPOLLOUT;
+
+		session_epoll_mod(ctx, sess, from_fd, from_events);
+
+		/* Re-enable EPOLLIN on to_fd — backpressure in the
+		 * other direction may have disabled it, and we need
+		 * to detect the peer's FIN to complete the close.
+		 */
+		session_epoll_mod(ctx, sess, to_fd, LKL_EPOLLIN);
 
 		/* Transition state */
 		if (sess->state == SESS_ESTABLISHED)
@@ -1456,7 +1472,8 @@ int lkl_proxy_poll(struct ipacc_ctx *ctx)
 	{
 		uint64_t now = ipacc_time_ms();
 
-		session_timeout_scan(ctx, ctx->cfg.tcp.connect_timeout_ms);
+		session_timeout_scan(ctx, ctx->cfg.tcp.connect_timeout_ms,
+				     ctx->cfg.tcp.half_close_timeout_ms);
 		syn_pending_timeout(&ctx->syn_pending, now);
 	}
 

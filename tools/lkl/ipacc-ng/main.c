@@ -703,7 +703,15 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		}
 
 	}
-	/* 5. Create LKL netdevs (creates poll threads, stores nd_id in ctx).
+	/* 5. Initialize IP→MAC table BEFORE creating netdevs so that
+	 *    adapter_tx → ipmac_lookup has a valid table from the start.
+	 *    Without this, stale packets from previous process runs that
+	 *    trigger LKL RST would hit an uninitialized table and produce
+	 *    spurious WARN ipmac miss messages.
+	 */
+	ipmac_table_init(&ctx->ipmac);
+
+	/* 6. Create LKL netdevs (creates poll threads, stores nd_id in ctx).
 	 *    Set wan_raw_sock=-1 BEFORE creating netdevs so any non-TCP
 	 *    packets arriving during startup are safely dropped (the guard
 	 *    in adapter_rx checks wan_raw_sock < 0). */
@@ -718,7 +726,7 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		goto err_proxy;
 	}
 
-	/* 6. Register TCP hooks on both netdevs (skip in forward-only mode) */
+	/* 7. Register TCP hooks on both netdevs (skip in forward-only mode) */
 	if (!ctx->cfg.forward_only) {
 	if (tcp_hook_register(ctx->lan_nd_id, TCP_HOOK_LAN) < 0) {
 		ipacc_log(LOG_ERR, "Failed to register LAN TCP hook");
@@ -730,14 +738,14 @@ int ipacc_init(struct ipacc_ctx *ctx)
 		goto err_lkl;
 	}
 
-	/* 7. Initialize proxy (epoll, listen sockets, session registry) */
+	/* 8. Initialize proxy (epoll, listen sockets, session registry) */
 	if (lkl_proxy_init(ctx) < 0) {
 		ipacc_log(LOG_ERR, "proxy_init failed");
 		goto err_lkl;
 	}
 	} /* !ctx->cfg.forward_only */
 
-	/* 8. Bring interfaces UP */
+	/* 9. Bring interfaces UP */
 	if (lkl_if_up(lkl_netdev_get_ifindex(ctx->lan_nd_id)) < 0) {
 		ipacc_log(LOG_ERR, "Failed to bring LAN interface UP (nd_id=%d)",
 			  ctx->lan_nd_id);

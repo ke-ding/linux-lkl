@@ -131,6 +131,7 @@ static void set_defaults(struct ipacc_cfg *cfg)
 	cfg->tcp.max_sessions = 256;
 	cfg->tcp.channel_condition = 0;
 	cfg->tcp.connect_timeout_ms = 30000;
+	cfg->tcp.half_close_timeout_ms = 0;
 	cfg->tcp.keepalive_idle = 60;
 	cfg->tcp.keepalive_intvl = 10;
 	cfg->tcp.keepalive_probes = 5;
@@ -397,6 +398,10 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 
 	/* Load config file (overrides defaults) */
 	ipacc_cfg_load_file(cfg, cfg->config_file);
+
+	/* half_close_timeout_ms = 8 * RTT */
+	if (cfg->qdisc.wan_rtt_ms > 0)
+		cfg->tcp.half_close_timeout_ms = cfg->qdisc.wan_rtt_ms * 8;
 
 	/*
 	 * All runtime parameters come from the config file.
