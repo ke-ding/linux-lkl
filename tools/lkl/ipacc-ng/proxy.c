@@ -1122,9 +1122,14 @@ static int proxy_relay(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 
 		sess->last_activity = ipacc_time_ms();
 
-		/* If both sides closed, clean up */
-		if (sess->state == SESS_CLOSED)
+		/* If both sides closed, clean up and signal caller
+		 * that the session was freed so it does not access
+		 * the dangling pointer.
+		 */
+		if (sess->state == SESS_CLOSED) {
 			proxy_close_session(ctx, sess);
+			return 1; /* session freed */
+		}
 
 		return 0;
 	}
@@ -1260,6 +1265,11 @@ static int proxy_handle_session_event(struct ipacc_ctx *ctx,
 		/* Switch epoll to wait for read events */
 		session_epoll_mod(ctx, sess, fd, LKL_EPOLLIN);
 
+		/* Re-enable EPOLLIN on the accepted fd (may have been
+		 * disabled above when data arrived during CONNECTING). */
+		if (to_fd >= 0)
+			session_epoll_mod(ctx, sess, to_fd, LKL_EPOLLIN);
+
 		ipacc_log(LOG_DEBUG,
 			  "connect complete fd=%d, session established", fd);
 
@@ -1275,6 +1285,16 @@ static int proxy_handle_session_event(struct ipacc_ctx *ctx,
 		return 0;
 	}
 
+	/* CONNECTING + EPOLLIN: data arrived on the accepted fd before
+	 * the peer connect completed.  Disable EPOLLIN temporarily to
+	 * break the level-triggered hot loop; data stays in the socket
+	 * buffer.  EPOLLIN is re-enabled when connect completes below.
+	 */
+	if (sess->state == SESS_CONNECTING && (events & LKL_EPOLLIN)) {
+		session_epoll_mod(ctx, sess, fd, 0);
+		return 0;
+	}
+
 	/* ESTABLISHED / HALF_CLOSE: relay data */
 	if (sess->state == SESS_ESTABLISHED ||
 	    sess->state == SESS_HALF_CLOSE) {
@@ -1286,6 +1306,13 @@ static int proxy_handle_session_event(struct ipacc_ctx *ctx,
 				return 0;
 			}
 			ret = proxy_relay(ctx, sess, from_fd, to_fd, dir);
+			if (ret > 0) {
+				/* proxy_relay freed the session
+				 * (state → CLOSED).  Do not
+				 * access sess below.
+				 */
+				return 0;
+			}
 			if (ret < 0) {
 				proxy_close_session(ctx, sess);
 				return ret;
