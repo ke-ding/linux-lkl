@@ -1006,9 +1006,23 @@ static int proxy_relay(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 	 */
 	if (sess->buf[buf_dir].offset + sess->buf[buf_dir].len >= high_water) {
 		if (sess->buf[buf_dir].len > 0) {
+			int other = (buf_dir == DIR_LAN2WAN) ?
+				DIR_WAN2LAN : DIR_LAN2WAN;
+
 			session_epoll_mod(ctx, sess, from_fd, 0);
 			session_epoll_mod(ctx, sess, to_fd,
 					  LKL_EPOLLIN | LKL_EPOLLOUT);
+
+			ipacc_log(LOG_INFO,
+				  "bp: dir=%d buf=(%d+%d/%d) other=(%d+%d/%d) fd%d->0 fd%d->IO",
+				  buf_dir,
+				  sess->buf[buf_dir].offset,
+				  sess->buf[buf_dir].len,
+				  sess->buf[buf_dir].cap,
+				  sess->buf[other].offset,
+				  sess->buf[other].len,
+				  sess->buf[other].cap,
+				  from_fd, to_fd);
 		}
 		return 0;
 	}
@@ -1039,6 +1053,9 @@ static int proxy_relay(struct ipacc_ctx *ctx, struct ipacc_session *sess,
 				sess->bytes_wan2lan += nread;
 				sess->pkts_wan2lan++;
 			}
+			ipacc_log(LOG_DEBUG,
+				  "relay: fd%d->fd%d n=%ld dir=%d",
+				  from_fd, to_fd, nread, dir);
 			sess->last_activity = ipacc_time_ms();
 			return 0;
 		}
@@ -1349,9 +1366,14 @@ static int proxy_handle_session_event(struct ipacc_ctx *ctx,
 			/* If buffer fully drained, re-enable EPOLLIN on
 			 * peer fd (may have been removed by proxy_relay
 			 * to break an EPOLLIN hot loop). */
-			if (sess->buf[buf_dir].len == 0 && to_fd >= 0)
-				session_epoll_mod(ctx, sess, to_fd,
-						  LKL_EPOLLIN);
+			if (sess->buf[buf_dir].len == 0 && to_fd >= 0) {
+				int other_dir = (buf_dir == DIR_LAN2WAN) ? DIR_WAN2LAN : DIR_LAN2WAN;
+				session_epoll_mod(ctx, sess, to_fd, LKL_EPOLLIN);
+				if (sess->buf[other_dir].len > 0)
+					ipacc_log(LOG_WARN,
+						  "drain: dir=%d done, other dir=%d has %d bytes (DEADLOCK?)",
+						  buf_dir, other_dir, sess->buf[other_dir].len);
+			}
 		}
 
 		/* After draining, if state transitioned to CLOSED,
