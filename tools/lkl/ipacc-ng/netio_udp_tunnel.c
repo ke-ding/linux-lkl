@@ -170,11 +170,11 @@ static int tunnel_tx_batch(struct ipacc_netio *nio, struct iovec *iov,
 	return total;
 }
 
-static int tunnel_poll(struct ipacc_netio *nio, int timeout_ms)
+static int tunnel_poll(struct ipacc_netio *nio, int timeout_ms, int want_tx)
 {
 	struct udp_tunnel_state *ts = nio->priv;
 
-	return ts->inner->ops->poll(ts->inner, timeout_ms);
+	return ts->inner->ops->poll(ts->inner, timeout_ms, want_tx);
 }
 
 static void tunnel_poll_hup(struct ipacc_netio *nio)
@@ -249,6 +249,13 @@ struct ipacc_netio *ipacc_udp_tunnel_wrap(struct ipacc_netio *inner,
 	memcpy(nio->mac, inner->mac, ETH_ALEN);
 	nio->ifname = inner->ifname;
 	nio->tx_lock = inner->tx_lock;
+	/* Share the inner wake pipe (tunnel_poll delegates to the inner
+	 * backend, which polls its own wake_pipe[0]).  Not the owner:
+	 * the inner netio closes the fds on destroy.
+	 */
+	nio->wake_pipe[0] = inner->wake_pipe[0];
+	nio->wake_pipe[1] = inner->wake_pipe[1];
+	nio->wake_pipe_owner = 0;
 
 	ipacc_log(LOG_INFO,
 		  "UDP tunnel: src=%02x:%02x:%02x:%02x:%02x:%02x "

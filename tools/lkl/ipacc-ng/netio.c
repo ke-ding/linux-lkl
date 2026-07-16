@@ -2,6 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+#include <fcntl.h>
 #include <errno.h>
 #include <arpa/inet.h>
 #include <net/if.h>
@@ -29,6 +30,15 @@ struct ipacc_netio_adapter {
 	struct ipacc_netio	*nio;
 	struct ipacc_ctx	*ctx;
 	int			 role;
+	/*
+	 * Set by adapter_tx when the backend reports would-block; tells
+	 * adapter_poll to ask the backend for TX writability.  Cleared by
+	 * adapter_poll when LKL_DEV_NET_POLL_TX is reported.  No locking
+	 * needed: if poll clears it, virtio retries the TX which re-sets
+	 * the flag on a renewed would-block (same protocol as the stock
+	 * LKL virtio_net_fd backend).
+	 */
+	int			 poll_tx;
 	struct lkl_netdev	 nd;
 	uint8_t			 flat_buf[IPACC_MAX_FRAME]
 				 __attribute__((aligned(4)));
@@ -61,6 +71,35 @@ static uint8_t *iov_to_flat(struct iovec *iov, int cnt, int *frame_len,
 
 	*frame_len = total;
 	return buf;
+}
+
+/*
+ * adapter_tx_done - translate a netio TX result into virtio semantics.
+ *
+ * rc > 0:  frame sent, report the request as completed.
+ * rc == 0: backend would block (socket sndbuf or TX ring full).
+ *          Return -1 so virtio keeps the request queued, arm poll_tx
+ *          and wake the poll thread so it starts watching writability
+ *          and reports LKL_DEV_NET_POLL_TX for the retry.  Without
+ *          this the TX queue freezes forever (arm32 iperf3 stall).
+ * rc < 0:  hard TX error.  Drop the frame but report success to
+ *          virtio: retrying a hard error would wedge the whole TX
+ *          queue, while a drop is recovered by TCP retransmission.
+ */
+static int adapter_tx_done(struct ipacc_netio_adapter *adp, int rc)
+{
+	if (rc > 0)
+		return 0;
+
+	if (rc == 0) {
+		adp->poll_tx = 1;
+		ipacc_netio_tx_wake(adp->nio);
+		adp->ctx->stats.tx_wouldblock++;
+		return -1;
+	}
+
+	adp->ctx->stats.tx_hard_drops++;
+	return 0;
 }
 
 /*
@@ -101,16 +140,12 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 		if (adp->role == NETIO_ROLE_WAN) {
 			int rc = ipacc_netio_tx(adp->ctx->wan_netio,
 				 frame, frame_len);
-			if (rc <= 0)
-				return -1;
+			return adapter_tx_done(adp, rc);
 		} else {
 			int rc = ipacc_netio_tx(adp->ctx->lan_netio,
 					 frame, frame_len);
-			if (rc <= 0)
-				return -1;
+			return adapter_tx_done(adp, rc);
 		}
-
-		return 0;
 	}
 
 	{
@@ -169,15 +204,11 @@ static int adapter_tx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 	if (adp->role == NETIO_ROLE_WAN) {
 		int rc = ipacc_netio_tx(adp->ctx->wan_netio,
 					 frame, frame_len);
-		if (rc <= 0)
-			return -1;
+		return adapter_tx_done(adp, rc);
 	} else {
 		int rc = ipacc_netio_tx(adp->ctx->lan_netio, frame, frame_len);
-		if (rc <= 0)
-			return -1;
+		return adapter_tx_done(adp, rc);
 	}
-
-	return 0;
 }
 
 /*
@@ -304,13 +335,23 @@ static int adapter_rx(struct lkl_netdev *nd, struct iovec *iov, int cnt)
 static int adapter_poll(struct lkl_netdev *nd)
 {
 	struct ipacc_netio_adapter *adp;
+	int ret;
 
 	adp = container_of(nd, struct ipacc_netio_adapter, nd);
 
 	if (adp->ctx->sig.shutting_down)
 		return 0;
 
-	return adp->nio->ops->poll(adp->nio, -1);
+	ret = adp->nio->ops->poll(adp->nio, -1, adp->poll_tx);
+
+	/*
+	 * Clear poll_tx before virtio retries the stalled TX: a renewed
+	 * would-block re-sets it (and wakes us again), so no lost wakeup.
+	 */
+	if (ret > 0 && (ret & LKL_DEV_NET_POLL_TX))
+		adp->poll_tx = 0;
+
+	return ret;
 }
 
 static void adapter_poll_hup(struct lkl_netdev *nd)
@@ -444,6 +485,8 @@ struct ipacc_netio *ipacc_netio_create(const char *ifname, int mode)
 		free(nio);
 		return NULL;
 	}
+	nio->wake_pipe[0] = -1;
+	nio->wake_pipe[1] = -1;
 
 	/* Select backend */
 #ifdef LKL_HOST_CONFIG_NETMAP
@@ -487,6 +530,21 @@ struct ipacc_netio *ipacc_netio_create(const char *ifname, int mode)
 #endif
 	}
 
+	/* Self-wake pipe so TX context can interrupt a blocked poll
+	 * (see ipacc_netio_tx_wake).  Non-blocking on both ends: a full
+	 * pipe already holds a pending wake byte.
+	 */
+	if (pipe(nio->wake_pipe) == 0) {
+		fcntl(nio->wake_pipe[0], F_SETFL, O_NONBLOCK);
+		fcntl(nio->wake_pipe[1], F_SETFL, O_NONBLOCK);
+		nio->wake_pipe_owner = 1;
+	} else {
+		ipacc_log(LOG_WARN, "netio: wake pipe failed for %s: %s",
+			  ifname, strerror(errno));
+		nio->wake_pipe[0] = -1;
+		nio->wake_pipe[1] = -1;
+	}
+
 	ipacc_log(LOG_INFO, "netio_create: %s mode=%s fd=%d",
 		  ifname,
 #ifdef LKL_HOST_CONFIG_NETMAP
@@ -520,6 +578,13 @@ void ipacc_netio_destroy(struct ipacc_netio *nio)
 
 	if (nio->ops && nio->ops->close)
 		nio->ops->close(nio);
+
+	if (nio->wake_pipe_owner) {
+		if (nio->wake_pipe[0] >= 0)
+			close(nio->wake_pipe[0]);
+		if (nio->wake_pipe[1] >= 0)
+			close(nio->wake_pipe[1]);
+	}
 
 	if (nio->tx_lock)
 		lkl_host_ops.mutex_free(nio->tx_lock);

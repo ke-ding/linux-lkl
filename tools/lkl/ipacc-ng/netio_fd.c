@@ -133,18 +133,31 @@ static int netio_fd_tx_batch(struct ipacc_netio *nio, struct iovec *iov, int cnt
 	return total;
 }
 
-static int netio_fd_poll(struct ipacc_netio *nio, int timeout_ms)
+static int netio_fd_poll(struct ipacc_netio *nio, int timeout_ms, int want_tx)
 {
 	struct netio_fd *fd = nio->priv;
-	struct pollfd pfd;
+	struct pollfd pfds[2];
+	int nfds = 1;
 	int ret;
 
-	pfd.fd = fd->fd;
-	pfd.events = POLLIN;
-	pfd.revents = 0;
+	pfds[0].fd = fd->fd;
+	pfds[0].events = POLLIN;
+	pfds[0].revents = 0;
+	if (want_tx)
+		pfds[0].events |= POLLOUT;
+
+	/* Wake pipe: lets TX context interrupt this poll so a newly
+	 * raised want_tx takes effect (see ipacc_netio_tx_wake).
+	 */
+	if (nio->wake_pipe[0] >= 0) {
+		pfds[1].fd = nio->wake_pipe[0];
+		pfds[1].events = POLLIN;
+		pfds[1].revents = 0;
+		nfds = 2;
+	}
 
 	do {
-		ret = poll(&pfd, 1, timeout_ms >= 0 ? timeout_ms : -1);
+		ret = poll(pfds, nfds, timeout_ms >= 0 ? timeout_ms : -1);
 	} while (ret == -1 && errno == EINTR);
 
 	if (ret < 0)
@@ -152,12 +165,20 @@ static int netio_fd_poll(struct ipacc_netio *nio, int timeout_ms)
 	if (ret == 0)
 		return 0;
 
+	if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+		char tmp[64];
+
+		while (read(nio->wake_pipe[0], tmp, sizeof(tmp)) > 0)
+			;
+	}
+
 	ret = 0;
-	if (pfd.revents & (POLLIN | POLLPRI))
+	if (pfds[0].revents & (POLLIN | POLLPRI))
 		ret |= LKL_DEV_NET_POLL_RX;
-	if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+	if (pfds[0].revents & POLLOUT)
+		ret |= LKL_DEV_NET_POLL_TX;
+	if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
 		ret |= LKL_DEV_NET_POLL_HUP;
-	ret |= LKL_DEV_NET_POLL_TX;
 
 	return ret;
 }
