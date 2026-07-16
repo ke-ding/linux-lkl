@@ -18,6 +18,10 @@ struct ipacc_stats {
 
 	uint64_t  non_tcp_tx_drops;
 
+	/* LKL netdev TX path: would-block retries and hard-error drops */
+	uint64_t  tx_wouldblock;
+	uint64_t  tx_hard_drops;
+
 	uint64_t  tunnel_tx_encap;
 	uint64_t  tunnel_rx_decap;
 	uint64_t  tunnel_rx_drop_short;

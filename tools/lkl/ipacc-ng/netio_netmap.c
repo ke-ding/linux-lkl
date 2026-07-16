@@ -278,16 +278,18 @@ static int netio_netmap_tx_batch(struct ipacc_netio *nio, struct iovec *iov,
 	return total;
 }
 
-static int netio_netmap_poll(struct ipacc_netio *nio, int timeout_ms)
+static int netio_netmap_poll(struct ipacc_netio *nio, int timeout_ms,
+			     int want_tx)
 {
 	struct netio_netmap *nm = nio->priv;
-	struct pollfd pfd;
+	struct pollfd pfds[2];
+	int nfds = 1;
 	int ret;
 	int mask;
 
-	pfd.fd = nm->nmd->fd;
-	pfd.events = 0;
-	pfd.revents = 0;
+	pfds[0].fd = nm->nmd->fd;
+	pfds[0].events = 0;
+	pfds[0].revents = 0;
 	mask = 0;
 
 	/*
@@ -304,12 +306,29 @@ static int netio_netmap_poll(struct ipacc_netio *nio, int timeout_ms)
 	if (!nm_ring_empty(nm->rx_ring))
 		mask |= LKL_DEV_NET_POLL_RX;
 
+	/* A stalled TX (ring was full) can retry as soon as slots freed */
+	if (want_tx && !nm_ring_empty(nm->tx_ring))
+		mask |= LKL_DEV_NET_POLL_TX;
+
 	if (mask)
 		return mask;
 
-	pfd.events = POLLIN;
+	pfds[0].events = POLLIN;
+	if (want_tx)
+		pfds[0].events |= POLLOUT;
+
+	/* Wake pipe: lets TX context interrupt this poll so a newly
+	 * raised want_tx takes effect (see ipacc_netio_tx_wake).
+	 */
+	if (nio->wake_pipe[0] >= 0) {
+		pfds[1].fd = nio->wake_pipe[0];
+		pfds[1].events = POLLIN;
+		pfds[1].revents = 0;
+		nfds = 2;
+	}
+
 	do {
-		ret = poll(&pfd, 1, timeout_ms >= 0 ? timeout_ms : -1);
+		ret = poll(pfds, nfds, timeout_ms >= 0 ? timeout_ms : -1);
 	} while (ret == -1 && errno == EINTR);
 
 	if (ret < 0)
@@ -317,10 +336,19 @@ static int netio_netmap_poll(struct ipacc_netio *nio, int timeout_ms)
 	if (ret == 0)
 		return 0;
 
+	if (nfds == 2 && (pfds[1].revents & POLLIN)) {
+		char tmp[64];
+
+		while (read(nio->wake_pipe[0], tmp, sizeof(tmp)) > 0)
+			;
+	}
+
 	mask = 0;
-	if (pfd.revents & (POLLIN | POLLPRI))
+	if (pfds[0].revents & (POLLIN | POLLPRI))
 		mask |= LKL_DEV_NET_POLL_RX;
-	if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL))
+	if (pfds[0].revents & POLLOUT)
+		mask |= LKL_DEV_NET_POLL_TX;
+	if (pfds[0].revents & (POLLERR | POLLHUP | POLLNVAL))
 		mask |= LKL_DEV_NET_POLL_HUP;
 
 	return mask;

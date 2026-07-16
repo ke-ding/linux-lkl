@@ -40,6 +40,9 @@ void ipacc_stats_dump(struct ipacc_ctx *ctx)
 		  (unsigned long long)ctx->stats.bytes_non_tcp_lan2wan,
 		  (unsigned long long)ctx->stats.bytes_non_tcp_wan2lan,
 		  (unsigned long long)ctx->stats.non_tcp_tx_drops);
+	ipacc_log(LOG_INFO, "Netdev TX: wouldblock: %llu  drops: %llu",
+		  (unsigned long long)ctx->stats.tx_wouldblock,
+		  (unsigned long long)ctx->stats.tx_hard_drops);
 	ipacc_log(LOG_INFO, "Pacing: enabled");
 	ipacc_log(LOG_INFO, "MAC Pending: overflows: %llu",
 		  (unsigned long long)ctx->stats.syn_pending_overflow);
