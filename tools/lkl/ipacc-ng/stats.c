@@ -4,7 +4,7 @@
 #include "main.h"
 #include "log.h"
 #include "stats.h"
-#include "lkl_proxy.h"
+#include "proxy.h"
 
 void ipacc_stats_dump(struct ipacc_ctx *ctx)
 {

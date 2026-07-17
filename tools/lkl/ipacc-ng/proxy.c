@@ -11,7 +11,7 @@
 #include "log.h"
 #include "session.h"
 #include "ipmac.h"
-#include "lkl_proxy.h"
+#include "proxy.h"
 
 #ifndef IFNAMSIZ
 #define IFNAMSIZ	16

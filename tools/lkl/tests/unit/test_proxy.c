@@ -17,7 +17,7 @@
  * kernel and is covered by E2E tests (test_proxy.py, test_integration.py).
  */
 #include "test_common.h"
-#include "lkl_proxy.h"
+#include "proxy.h"
 #include "tcp_hook.h"
 #include "main.h"
 #include "session.h"

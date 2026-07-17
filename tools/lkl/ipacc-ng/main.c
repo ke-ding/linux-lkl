@@ -15,7 +15,7 @@
 #include "stats.h"
 #include "session.h"
 #include "tcp_hook.h"
-#include "lkl_proxy.h"
+#include "proxy.h"
 #include <lkl/linux/netlink.h>
 #include <lkl/linux/rtnetlink.h>
 #include <lkl/linux/pkt_sched.h>
