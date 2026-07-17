@@ -30,7 +30,6 @@ enum {
 	OPT_MAX_SESSIONS,
 	OPT_CC_ALGO,
 	OPT_CONNECT_TIMEOUT,
-	OPT_KEEPALIVE_TIMEOUT,
 	OPT_WAN_MTU,
 	OPT_IO_MODE,
 	OPT_LKL_MEMORY,
@@ -58,7 +57,6 @@ static struct option long_options[] = {
 	{"max-sessions",       required_argument, 0, OPT_MAX_SESSIONS},
 	{"cc-algo",           required_argument, 0, OPT_CC_ALGO},
 	{"connect-timeout",   required_argument, 0, OPT_CONNECT_TIMEOUT},
-	{"keepalive-timeout", required_argument, 0, OPT_KEEPALIVE_TIMEOUT},
 	{"wan-mtu",           required_argument, 0, OPT_WAN_MTU},
 	{"io-mode",           required_argument, 0, OPT_IO_MODE},
 	{"lkl-memory",        required_argument, 0, OPT_LKL_MEMORY},
@@ -428,7 +426,6 @@ static void print_usage(const char *prog)
 	       "  -t, --connect-timeout <ms>   Connection timeout ms"
 	       " (default: 30000)\n"
 	       "  -K, --keepalive-timeout <ms> Keepalive timeout ms"
-	       " (default: 120000)\n"
 	       "  -m, --wan-mtu <bytes>        WAN MTU (default: 1500)\n"
 	       "  -i, --io-mode <mode>         Access method: netmap|rawsock"
 	       " (default: netmap)\n"
@@ -558,9 +555,6 @@ int ipacc_cfg_parse(struct ipacc_cfg *cfg, int argc, char **argv)
 			break;
 		case 't': case OPT_CONNECT_TIMEOUT:
 			cfg->tcp.connect_timeout_ms = atoi(optarg);
-			break;
-		case 'K': case OPT_KEEPALIVE_TIMEOUT:
-			cfg->tcp.keepalive_timeout_ms = atoi(optarg);
 			break;
 		case 'm': case OPT_WAN_MTU:
 			cfg->net.wan_mtu = atoi(optarg);
